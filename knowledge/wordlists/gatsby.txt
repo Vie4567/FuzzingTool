@@ -1,0 +1,23 @@
+# Gatsby — đường dẫn build cố định & lộ lọt thường gặp
+/page-data/
+/page-data/app-data.json
+/page-data/index/page-data.json
+/static/
+/sw.js
+/webpack.stats.json
+/chunk-map.json
+/render-page.js.map
+/app-data.json
+/404.html
+/404/
+/manifest.webmanifest
+/icons/
+/favicon-32x32.png
+/robots.txt
+/.cache/
+/public/
+/gatsby-config.js
+/package.json
+/.env
+/.env.development
+/.env.production

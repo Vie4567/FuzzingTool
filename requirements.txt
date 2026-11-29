@@ -7,3 +7,10 @@ langchain-openai==1.7.2
 langchain-core==1.6.12
 langgraph==1.2.16
 python-dotenv==1.2.4
+
+# Pipeline v2 (Architecture.md section 1.3): MCP tool server, Neo4j KG driver, HAR capture.
+# mcp 2.x: FastMCP is now mcp.server.mcpserver.MCPServer.
+# Playwright browsers are a separate download: python -m playwright install chromium
+mcp==2.3.0
+neo4j==6.4.1
+playwright==1.65.2

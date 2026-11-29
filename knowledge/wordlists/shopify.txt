@@ -1,9 +1,20 @@
+# Shopify storefront — endpoint & JSON công khai
 /admin
+/admin/api
 /account
+/account/login
+/cart
 /cart.json
 /products.json
 /collections.json
+/collections/all
 /pages.json
 /blogs.json
-/cdn/shop/
 /checkouts/
+/password
+/sitemap.xml
+/sitemap_products_1.xml
+/apps/
+/.well-known/shopify/monorail
+/robots.txt
+/cdn/shop/

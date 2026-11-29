@@ -1,0 +1,23 @@
+# Vue.js SPA (vue-cli / webpack) — build artifacts & lộ lọt thường gặp
+/js/
+/css/
+/img/
+/js/app.js
+/js/chunk-vendors.js
+/js/app.js.map
+/css/app.css
+/manifest.json
+/service-worker.js
+/sw.js
+/precache-manifest.js
+/index.html
+/favicon.ico
+/robots.txt
+/dist/
+/static/
+/.env
+/.env.local
+/.env.development
+/.env.production
+/package.json
+/vue.config.js

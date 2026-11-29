@@ -1,0 +1,19 @@
+# SvelteKit — đường dẫn build cố định & lộ lọt thường gặp
+/_app/
+/_app/immutable/
+/_app/immutable/chunks/
+/_app/immutable/entry/
+/_app/immutable/nodes/
+/_app/version.json
+/__data.json
+/app.html
+/favicon.png
+/favicon.ico
+/robots.txt
+/build/
+/.svelte-kit/
+/.env
+/.env.local
+/package.json
+/svelte.config.js
+/vite.config.js

@@ -1,5 +1,19 @@
+# CodeIgniter — thư mục lõi, cấu hình, log
+/index.php/
 /application/
+/application/config/
+/application/config/config.php
+/application/config/database.php
+/application/logs/
+/application/controllers/
+/application/views/
 /system/
+/system/core/
+/writable/
+/writable/logs/
+/writable/cache/
+/public/
+/spark
 /.env
 /composer.json
 /index.php

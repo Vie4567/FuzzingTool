@@ -22,3 +22,6 @@ output_samples/
 logs/
 knowledge_store/
 *.log
+
+# credential profile cục bộ (không commit)
+auth.json

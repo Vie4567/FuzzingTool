@@ -1,7 +1,19 @@
+# Strapi headless CMS — admin, content API, upload
 /admin
+/admin/init
+/admin/auth/login
+/admin/users-permissions/roles
 /api/
+/content-manager/
+/content-type-builder/
+/content-type-builder/content-types
+/users-permissions/
+/upload/
+/upload/files
 /documentation/
 /documentation/v1.0.0
+/graphql
+/_health
 /.env
 /config/
 /extensions/

@@ -1,0 +1,91 @@
+"""T-6.2 (Architecture.md §9): query-parameter discovery on verified endpoints.
+
+Scope: for each verified GET endpoint (top `max_endpoints`), a control request
+with a random unknown name `__sentinel_unknown_<32 hex>` is sent twice and must
+be stable. Each candidate name (endpoint-specific seeds from forms / JSON keys /
+specs first, then global seeds, then naming-style mutations) is sent once with a
+random `sentinel_<32 hex>` value; it is a hit when the response differs from the
+control (status, Content-Type, or both length beyond the floor and simhash
+beyond Hamming 3) or reflects its own value while the control did not. A hit
+is confirmed by one repeat with a fresh value. Bodies are compared after the
+request's own name/value/query reflections are removed.
+
+Names or endpoints matching the existing unsafe vocabulary of
+parameter_verification (token, password, delete, redirect, logout, payment, ...)
+are never probed. Deliberately NOT done: POST/body parameters, header or cookie
+parameters, value-type inference.
+"""
+import secrets
+from urllib.parse import quote, urlencode
+
+from src.tools.parameter_verification import _UNSAFE_NAME, _UNSAFE_PATH
+from .fragments import STYLES, render, split_words
+from .verifier import HAMMING_MAX, LENGTH_FLOOR_BYTES, LENGTH_FLOOR_RATIO, Signature, hamming
+
+
+def mutations(name):
+    words = split_words(name)
+    variants = [name] + ([render(words, style) for style in STYLES] if len(words) > 1 else [])
+    return list(dict.fromkeys(v for v in variants if v))
+
+
+def _differs(a, b):
+    if a.status != b.status or a.content_type != b.content_type:
+        return True
+    tolerance = max(LENGTH_FLOOR_BYTES, LENGTH_FLOOR_RATIO * max(a.length, b.length))
+    return abs(a.length - b.length) > tolerance and hamming(a.simhash, b.simhash) > HAMMING_MAX
+
+
+class ParameterProber:
+    def __init__(self, engine, origin, *, max_requests=200, max_endpoints=10, names_per_endpoint=40):
+        self.engine, self.origin = engine, origin
+        self.max_requests, self.max_endpoints, self.names_per_endpoint = max_requests, max_endpoints, names_per_endpoint
+        self.requests = 0
+
+    def _get(self, path, name, value):
+        url = f"{self.origin}{quote(path)}?{urlencode([(name, value)])}"
+        result = self.engine.fetch(url)
+        if result.get("attempted"):
+            self.requests += 1
+        if result.get("status_code") is None:
+            return None, False
+        body = result.get("body") or ""
+        return Signature.of(result, url, extra=(name, value, quote(name), quote(value))), value in body
+
+    def _budget(self, needed=1):
+        return self.requests + needed <= self.max_requests
+
+    def probe(self, endpoints, names_by_endpoint, global_names):
+        findings = []
+        for path in endpoints[: self.max_endpoints]:
+            if _UNSAFE_PATH.search(path) or not self._budget(2):
+                continue
+            control_name = f"__sentinel_unknown_{secrets.token_hex(16)}"
+            c1, c1_reflect = self._get(path, control_name, f"sentinel_{secrets.token_hex(16)}")
+            c2, c2_reflect = self._get(path, control_name, f"sentinel_{secrets.token_hex(16)}")
+            if c1 is None or c2 is None or _differs(c1, c2):
+                continue  # unstable endpoint: no trustworthy control
+            names = list(names_by_endpoint.get(path, ())) + [n for n in global_names
+                                                             if n not in names_by_endpoint.get(path, ())]
+            expanded = []
+            for name in names:
+                expanded.extend(mutations(name))
+            expanded = [n for n in dict.fromkeys(expanded) if not _UNSAFE_NAME.search(n)][: self.names_per_endpoint]
+            for name in expanded:
+                if not self._budget(2):
+                    return findings
+                sig, reflected = self._get(path, name, f"sentinel_{secrets.token_hex(16)}")
+                if sig is None:
+                    continue
+                differs = _differs(sig, c1)
+                reflects = reflected and not (c1_reflect or c2_reflect)
+                if not (differs or reflects):
+                    continue
+                again, reflected2 = self._get(path, name, f"sentinel_{secrets.token_hex(16)}")
+                if again is None:
+                    continue
+                if (differs and _differs(again, c1) and not _differs(again, sig)) or (reflects and reflected2):
+                    findings.append({"endpoint": path, "name": name, "location": "query",
+                                     "signals": {"differs_from_control": differs, "reflects_value": reflects},
+                                     "verdict": "verified"})
+        return findings

@@ -1,0 +1,20 @@
+# Ghost CMS — đường dẫn cố định
+/ghost/
+/ghost/api/
+/ghost/api/content/
+/ghost/api/content/posts/
+/ghost/api/content/settings/
+/ghost/api/v3/admin/
+/ghost/api/admin/
+/members/
+/members/api/
+/members/api/member/
+/content/
+/content/images/
+/sitemap.xml
+/sitemap-pages.xml
+/sitemap-posts.xml
+/rss/
+/robots.txt
+/.well-known/
+/favicon.ico

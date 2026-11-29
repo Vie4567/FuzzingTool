@@ -1,9 +1,23 @@
+# Nuxt.js (2 & 3) — đường dẫn build/runtime cố định
 /_nuxt/
+/_nuxt/static/
+/_nuxt/builds/
+/_nuxt/builds/meta/
+/__nuxt
 /__nuxt_error
+/_island/
+/_loading/
 /api/
+/api/_content/query
+/api/_content/cache
 /.env
+/.env.local
 /package.json
+/nuxt.config.js
+/nuxt.config.ts
 /.git/config
 /public/
 /static/
 /favicon.ico
+/robots.txt
+/sitemap.xml

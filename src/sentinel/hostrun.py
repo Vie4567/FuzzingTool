@@ -1,0 +1,1223 @@
+"""Một host đã duyệt, theo playbook S1..S6 của plan v0.2:
+
+S1 grounding -> S2 context -> S3 baseline + lập nhánh -> (S5 parameter: lượt sớm trên
+endpoint crawl được) -> S4 agent nhánh song song (hàng đợi) -> differential theo
+credential -> S5 parameter (dự phòng, idempotent) -> S6 lesson + graph.
+
+S5 chạy sớm (trước S4) có chủ đích: param trên endpoint đã biết là phát hiện giá trị cao
+nhất và độc lập với fuzz, nên không được để mất khi S4 kích WAF làm host chết giữa chừng.
+
+LLM (qua MCP tool) lập kế hoạch, chia ngân sách, chọn batch/từ vựng, chấm điểm
+và trả lời critic; code sinh candidate, gửi qua một RequestEngine, xác minh, đo
+và ghi cả quyết định tất định bên cạnh quyết định LLM (act / shadow).
+
+Journal: `reserved` được ghi trước khi gửi; khi resume, request đã reserve không
+bao giờ được gửi lại.
+
+Khoá: `_state` bảo vệ trạng thái dùng chung giữa các agent; `_verify` tuần tự hoá
+verifier (baseline dùng chung). Thứ tự khi cần cả hai: _verify rồi _state.
+Request mạng và lời gọi LLM không giữ `_state`.
+"""
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import contextvars
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
+import random
+import statistics
+import threading
+import time
+from urllib.parse import parse_qsl, quote, urlsplit
+
+from src.coordinator.runtime import PipelineStopped
+from src.discovery.candidates import Candidate, generate, normalize_path, path_hash
+from src.discovery.fragments import analyze_paths, split_words, template
+from src.discovery.grounding import Grounding, GroundingParams, GroundingResult
+from src.discovery.journal import AuditJournal, JournalCorrupt, SessionLock, load_checkpoint
+from src.discovery.lexicon import generic_paths, lexicon
+from src.discovery.params import ParameterProber
+from src.discovery.verifier import Verifier, parent_dir
+from src.engine.authorization import DispatchNotAuthorized, engine_session
+from src.engine.canary import NetworkMonitor
+from src.engine.request_engine import EngineParams, HostUnavailable, RequestEngine
+from . import critic, sources
+from .auth import AuthError
+from .evaluate import host_metrics
+from .graph import sync_run
+from .network import RoutedTransport, WafDetector
+from .semantics import RANK_TOP, WEIGHTS, PlanRanker, apply_action_fragments, clean_context
+from .tools import ROLE_TOOLS
+
+HIT = ("verified", "auth_required")
+STOPS = (PipelineStopped, HostUnavailable, DispatchNotAuthorized)
+
+# Asset tĩnh gần như không nhận tham số truy vấn; loại khỏi danh sách dò param và khỏi
+# mục "đường dẫn động" của báo cáo để nhường chỗ cho endpoint thật (trang sản phẩm, API...).
+STATIC_EXT = (".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
+              ".ico", ".bmp", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp4", ".webm", ".mp3",
+              ".pdf", ".zip", ".gz", ".txt", ".xml")
+
+
+def _is_dynamic(path):
+    return not path.lower().endswith(STATIC_EXT)
+
+
+def plan_parameter_endpoints(crawled, verified, endpoint_params):
+    """Thứ tự dò tham số (B). Endpoint có query quan sát được lên trước, NHƯNG trong đó endpoint
+    đã THỰC SỰ được fetch (crawled/verified) ưu tiên tuyệt đối trên endpoint chỉ-quan-sát-làm-link:
+    link ngoài/tracking (fbclid, /dp/<asin> của Amazon, trang ASP.NET /(X(..))/...) cũng mang query
+    nhưng không phải mục tiêu, và vì sort theo chữ-số chúng từng chiếm sạch trần top-N khiến
+    /product?color, /collection?filter thật không bao giờ được dò (run 20261128T150954Z). Trong mỗi
+    nhóm: nhiều tham số trước rồi tới path (tất định). Asset tĩnh bị loại hẳn.
+    Nhóm: (1a) có param + đã fetch, (1b) có param + chỉ là link, (2) crawl động khác, (3) verified động."""
+    fetched = set(crawled) | set(verified)
+    with_params = [p for p in endpoint_params if _is_dynamic(p)]
+
+    def rich(p):
+        return (-len(endpoint_params.get(p) or ()), p)
+
+    ordered, seen = [], set()
+    groups = (sorted((p for p in with_params if p in fetched), key=rich),
+              sorted((p for p in with_params if p not in fetched), key=rich),
+              [p for p in crawled if _is_dynamic(p)],
+              [p for p in verified if _is_dynamic(p)])
+    for group in groups:
+        for p in group:
+            if p not in seen:
+                seen.add(p)
+                ordered.append(p)
+    return ordered
+
+
+@dataclass(frozen=True)
+class Params:
+    rollout: str = "act"             # act | shadow (T-12.8)
+    agents: int = 0                  # 0 = tự tính n_max (T-12.4); 1 = tuần tự
+    inflight: int = 0                # số fetch gối nhau trong một lượt (0 = auto theo RTT, kẹp [1,16])
+    baseline_batch: int = 50         # [TN]
+    batch: int = 100                 # [TN] batch tất định mỗi lượt
+    max_turns: int = 40              # [CS] chống lặp vô tận
+    max_branches: int = 8            # [CS]
+    max_rewind: int = 2              # [CS] max_stage_rewind
+    template_k: int = 5              # [TN] TP thứ 6 cùng template không tính vào yield
+    style_min_share: float = 0.15    # [TN] §14
+    weights: tuple = WEIGHTS         # [TN] §14
+    control_reserve: float = 0.15    # [CS] ngân sách cho control, lặp, auth, parameter
+    generic_per_branch: int = 100    # [TN]
+    param_max_requests: int = 200    # [CS]
+    param_endpoints: int = 10        # [CS]
+    auth_batch: int = 50             # [TN] candidate fuzz thêm cho mỗi credential
+    seclists_dir: str = None
+    har: str = None
+    browser: bool = False
+    wayback: bool = False
+
+    def __post_init__(self):
+        if self.rollout not in ("act", "shadow"):
+            raise ValueError("rollout must be act or shadow")
+        if not 0 <= self.agents <= 6:
+            raise ValueError("agents must be 0..6")
+        if not 0 <= self.inflight <= 16:
+            raise ValueError("inflight must be 0..16")
+        object.__setattr__(self, "weights", tuple(self.weights))
+        if len(self.weights) != 4 or any(w < 0 for w in self.weights):
+            raise ValueError("weights must be four non-negative numbers")
+
+
+class SessionRefused(RuntimeError):
+    """Mã công khai cố định."""
+
+
+class _Journaled:
+    """Proxy của một engine: reserve trước, đo sau, trace vào log, soi dấu hiệu chặn."""
+
+    def __init__(self, run, engine, kind=None):
+        self.run, self.engine, self.kind = run, engine, kind
+
+    def __getattr__(self, name):
+        return getattr(self.engine, name)
+
+    def fetch(self, url, method="GET"):
+        run = self.run
+        with run._seq:
+            run.seq += 1
+            rid = f"{run.epoch}:{run.seq}"
+        parts = urlsplit(url)
+        public = {"id": rid, "kind": self.kind or run.phase.get(), "path": parts.path or "/",
+                  "query_names": sorted({k for k, _ in parse_qsl(parts.query)})}
+        self.engine.wait_for_breaker(run.target.host)
+        run.journal.append("reserved", public)
+        started = time.perf_counter()
+        try:
+            result = self.engine.fetch(url, method)
+        except STOPS as exc:
+            reason = str(exc.args[0]) if exc.args else type(exc).__name__
+            run.journal.append("released", {"id": rid, "reason": reason})   # chưa rời tiến trình
+            run.log.warning("http", "refused", reason=reason, **public)
+            raise
+        elapsed = time.perf_counter() - started
+        info = result.get("engine") or {}
+        run.journal.append("measured", {"id": rid, "attempted": bool(result.get("attempted")),
+                                        "status": result.get("status_code"), "outcome": info.get("outcome"),
+                                        "requests_total": run.spent()})
+        run.log.debug("http", "fetch", method=method, status=result.get("status_code"),
+                      ms=round(elapsed * 1000, 1), outcome=info.get("outcome"), rps=info.get("rps"),
+                      breaker=info.get("breaker"), length=result.get("content_length"),
+                      error=(result.get("error") or {}).get("error_type"), **public)
+        if result.get("response_time") is not None:
+            blocked = run.waf.observe(result)
+            if blocked:
+                run.log.warning("waf", blocked, status=result.get("status_code"))
+                run.journal.append("waf", {"signal": blocked})
+                self.engine.block(run.target.host, blocked)   # đổi route hoặc dừng host
+        return result
+
+
+class _Phase(threading.local):
+    """Pha hiện tại của từng luồng (đi vào bản ghi reserved)."""
+    value = "setup"
+
+    def get(self):
+        return self.value
+
+
+class HostRun:
+    def __init__(self, target, authorization, config, *, output_dir, log, brain, tools, params=None,
+                 engine_params=None, tls_ca_file=None, ground_truth=None, rng_seed=0, router=None,
+                 profiles=(), canaries=(), graph=None):
+        self.target, self.authorization, self.config = target, authorization, dict(config)
+        self.output = Path(output_dir)
+        self.log = log.bind(host=f"{target.host}:{target.port}")
+        self.brain, self.tools = brain, tools
+        self.params = params or Params()
+        self.engine_params = engine_params or EngineParams()
+        self.tls_ca_file, self.ground_truth, self.rng_seed = tls_ca_file, ground_truth, rng_seed
+        self.router, self.profiles, self.canaries, self.graph = router, list(profiles), list(canaries), graph
+        self.waf = WafDetector()
+        self._state, self._verify, self._seq = threading.RLock(), threading.RLock(), threading.Lock()
+        self.phase = _Phase()
+        self.epoch, self.seq, self.requests_offset = 1, 0, 0
+        self.grounding = self.model = self.ranker = None
+        self.observed, self.crawled_ok, self.confirmed = [], [], []
+        self.aux_words, self.grounded_words = set(), set()
+        self.tried, self.tried_paths = set(), []
+        self.findings, self.branches, self.interrupted = {}, [], []
+        self.context, self.global_words = {}, {}
+        self.priors = {"lessons_success": [], "lessons_failure": [], "similar": []}
+        self.y_base, self.turn, self.planned, self.decisions = None, 0, False, 0
+        self.skip_stages, self.rewinds, self.reserved_budget = [], 0, 0
+        self.stop_reason = None
+        self.parameters, self.parameters_done = [], False
+        self.auth_results, self.auth_done, self.lessons = [], [], []
+        self.skip_grounding, self.verifier_state = set(), None
+        self.llm_latency = []
+        self._dispatch_pool = None
+
+    # ------------------------------------------------------------ lifecycle ----------
+    def run(self):
+        resume = (self.output / "journal.jsonl").is_file()
+        self.output.mkdir(parents=True, exist_ok=True)
+        with SessionLock(self.output, wait=10.0 if resume else 0.0):
+            return self._locked(resume)
+
+    def _locked(self, resume):
+        start = {"target_digest": hashlib.sha256(self.target.url.encode()).hexdigest(),
+                 "budget": self.config["http_max_requests"], "rollout": self.params.rollout}
+        path = self.output / "journal.jsonl"
+        if resume:
+            self.journal, records = AuditJournal.reopen(path)
+        else:
+            self.journal, records = AuditJournal(path), []
+        try:
+            if records:
+                finished = self._restore(records, start)
+                if finished is not None:
+                    self._sync_graph()   # ghi bù
+                    return finished
+                self.journal.append("session_resume", {"epoch": self.epoch, "spent": self.requests_offset,
+                                                       "interrupted": len(self.interrupted)})
+                self.log.info("session", "resume", epoch=self.epoch, spent=self.requests_offset,
+                              interrupted=len(self.interrupted))
+            else:
+                params = {k: v for k, v in asdict(self.params).items() if k not in ("har", "seclists_dir")}
+                self.journal.append("session_start", dict(start, params=params, llm=self.brain.enabled,
+                                                          profiles=[p.name for p in self.profiles]))
+                self.log.info("session", "start", target=self.target.url, budget=start["budget"],
+                              rollout=self.params.rollout, llm=self.brain.enabled,
+                              profiles=[p.name for p in self.profiles])
+            left = self.config["http_max_requests"] - self.requests_offset
+            config = dict(self.config, http_max_requests=max(1, left))
+            with engine_session(config, self.authorization) as budget:
+                self.budget = budget
+                if left <= 0:
+                    budget.stop_reason = "http_request_budget"
+                if self.router is not None:
+                    self.router.pins[self.target.host] = (self.authorization.pins()[self.target.host],
+                                                          self.target.port)
+                self._build_engine()
+                try:
+                    self._pipeline()
+                except HostUnavailable as exc:
+                    self.stop_reason = str(exc.args[0])
+                except PipelineStopped as exc:
+                    self.stop_reason = "stopped_" + str(exc.args[0])
+                report = self._finish()
+            self._sync_graph()
+            return report
+        except BaseException:
+            # journal giữ nguyên: chạy lại cùng thư mục để resume
+            self.log.exception("session", "aborted", phase=self.phase.get(), turn=self.turn)
+            raise
+        finally:
+            if self._dispatch_pool is not None:
+                self._dispatch_pool.shutdown(wait=True)
+                self._dispatch_pool = None
+            self.journal.close()
+
+    def _new_engine(self, credentials=None, label=None, rate_factor=1.0):
+        def on_engine(name, payload):
+            self.journal.append("engine." + name, dict(payload, profile=label))
+            self.log.info("engine", name, profile=label, **{k: v for k, v in payload.items() if k != "host"})
+
+        params = self.engine_params
+        if rate_factor != 1.0:   # request có auth đi chậm hơn (rps_auth = rps / 2)
+            from dataclasses import replace
+            top = max(1.0, min(params.aimd.max_rps, self.authorization.rate_ceiling) * rate_factor)
+            params = replace(params, aimd=replace(params.aimd, max_rps=top,
+                                                  start_rps=min(params.aimd.start_rps, top)))
+        canary = NetworkMonitor(self.canaries) if self.canaries else None
+
+        def factory(origin):
+            return RoutedTransport(origin, router=self.router, tls_ca_file=self.tls_ca_file,
+                                   credentials=credentials)
+
+        return RequestEngine(params, on_event=on_engine, canary=canary,
+                             rng=random.Random(self.rng_seed + self.epoch), transport_factory=factory,
+                             reroute=self.router.switch if self.router else None)
+
+    def _new_verifier(self, engine):
+        def on_verifier(name, payload):
+            self.journal.append("verifier." + name, payload)
+            self.log.debug("verifier", name, **payload)
+
+        return Verifier(engine, self.target.origin, on_event=on_verifier)
+
+    def _build_engine(self):
+        self.engine = self._new_engine()
+        self.http = _Journaled(self, self.engine)
+        self.verifier = self._new_verifier(self.http)
+        if self.verifier_state:
+            self.verifier.import_state(self.verifier_state)
+        self.rng = random.Random(self.rng_seed * 7919 + self.epoch + self.turn)
+        if self.grounding is not None:
+            self._register_sentinel()
+
+    def _register_sentinel(self):
+        first = self.grounding.fetched.get(urlsplit(self.target.url).path or "/")
+        if first and 200 <= first["status_code"] < 400:
+            self.engine.register_sentinel(self.target.url, first["status_code"])
+
+    def spent(self):
+        return self.requests_offset + self.budget.requests
+
+    def remaining(self):
+        return 0 if self.budget.stop_reason else max(0, self.budget.max_requests - self.budget.requests)
+
+    def affordable(self):
+        """Số candidate còn gửi được sau phần control/parameter và phần agent khác đang giữ."""
+        return int(self.remaining() - self.budget.max_requests * self.params.control_reserve
+                   - self.reserved_budget)
+
+    def _pipeline(self):
+        if self.grounding is None:
+            self._ground()
+        if not self.stop_reason:
+            if not self.context:
+                self._infer_context()
+            if self.y_base is None:
+                self._baseline()
+            if not self.planned:
+                self._plan()
+            if "params" not in self.skip_stages:
+                # S5 sớm: dò tham số trên endpoint crawl được TRƯỚC vòng fuzz. Đây là phát hiện
+                # giá trị cao nhất, ít nhiễu nhất (endpoint đã biết tồn tại + query quan sát được)
+                # và không phụ thuộc vào fuzz; chạy trước để nó không mất trắng khi vòng fuzz kích
+                # WAF làm host thành unreachable/blocked (xem run coolmate 20261128T134105Z).
+                self._parameters()
+            self._loop()
+            self._differential()
+        if "params" not in self.skip_stages:
+            self._parameters()   # dự phòng: idempotent qua parameters_done nếu lượt sớm đã chạy
+        if not self.budget.stop_reason:
+            self._lessons()
+
+    # ------------------------------------------------------------ S1 grounding -------
+    def _ground(self):
+        self.phase.value = "grounding"
+        grounding = Grounding(self.http, self.target, params=GroundingParams(), skip_paths=self.skip_grounding,
+                              on_event=lambda n, p: self.log.debug("grounding", n, **p))
+        result = grounding.run()
+        self.grounding = result
+        if result.stop_reason:
+            self.stop_reason = result.stop_reason
+        else:
+            self._register_sentinel()
+            sources.extra_http_sources(self.http, self.target, result, self.log)
+        if self.params.har:
+            try:
+                count = sources.import_har(self.params.har, self.target, result)
+                self.log.info("grounding", "har", entries=count)
+            except (OSError, ValueError, KeyError, TypeError):
+                self.log.exception("grounding", "har_failed")
+        if self.params.wayback:
+            sources.wayback_paths(self.target.host, result, self.target, self.log)
+        if self.params.browser and not self.stop_reason:
+            self.phase.value = "browser"
+            sources.browse(self.http, self.target, result, self.log,
+                           max_requests=max(0, self.affordable() // 5),
+                           paths=(urlsplit(self.target.url).path or "/",))
+        self._absorb_grounding()
+        self.log.info("grounding", "done", observed=len(self.observed), fetched=len(result.fetched),
+                      tech=dict(result.tech.most_common(8)), title=result.title,
+                      parameters=len(result.parameters))
+        if not result.fetched or not self.observed:
+            self.log.warning("grounding", "empty", hint="target không trả trang nào dùng được",
+                             redirects=result.redirects)
+        self._checkpoint("grounding")
+
+    def _absorb_grounding(self):
+        result = self.grounding
+        self.observed = sorted(p for p in result.observations if normalize_path(p))
+        self.crawled_ok = sorted(p for p, m in result.fetched.items()
+                                 if m["valid"] and 200 <= m["status_code"] < 300)
+        for path, row in result.observations.items():
+            weak = {"robots", "sitemap", "wayback"}
+            words = self.grounded_words if set(row["sources"]) - weak else self.aux_words
+            words.update(split_words(path))
+        for path in result.fetched:
+            self._mark(path)
+        self._rebuild()
+
+    def _rebuild(self):
+        self.model = analyze_paths(self.observed + self.confirmed)
+        apply_action_fragments(self.model, self.context.get("action_fragments", []))
+        if self.ranker is None:
+            self.ranker = PlanRanker(self.grounded_words, self.aux_words, plan_weights=self.params.weights)
+
+    def _techs(self):
+        return [t for t, _ in self.grounding.tech.most_common(8)]
+
+    # ------------------------------------------------------------ S2 context ---------
+    def _load_priors(self):
+        """Prior và lesson từ graph (truy vấn định sẵn)."""
+        if self.graph is None:
+            return
+        try:
+            techs, domain = self._techs(), self.context.get("domain")
+            self.ranker.kg_prior = self.graph.prior(techs, domain)
+            self.priors = {"lessons_success": self.graph.lessons(techs, domain, "success"),
+                           "lessons_failure": self.graph.lessons(techs, domain, "failure"),
+                           "similar": self.graph.similar_targets(techs, domain)}
+            self.log.info("graph", "priors", words=len(self.ranker.kg_prior),
+                          lessons=len(self.priors["lessons_success"]) + len(self.priors["lessons_failure"]),
+                          similar=len(self.priors["similar"]))
+        except Exception:
+            self.log.exception("graph", "read_failed")
+
+    def _infer_context(self):
+        default = {"action": "context.infer", "why": "không dùng LLM: chỉ dùng dữ liệu quan sát",
+                   "expected": {}, "args": {"domain": None, "sub_domains": [], "api_style": None,
+                                            "confidence": 0.0, "evidence": [], "action_fragments": [],
+                                            "words": {}}}
+        state = {"title": self.grounding.title, "description": self.grounding.description,
+                 "technologies": self._techs(), "observed_paths": self.observed[:100],
+                 "confirmed": self.confirmed[-50:], "resource_fragments":
+                     [r for r, _ in self.model.resources.most_common(40)],
+                 "conventions": {k: v["shares"] for k, v in self.model.conventions.items()}}
+        plan = self._decide("planner", "context", ["context.infer"], state, default, turn=self.turn)
+        args = plan["args"]
+        with self._state:   # rewind chạy trong luồng agent khi agent khác đang đọc mô hình
+            self.context = dict(clean_context(args, self.observed + self.confirmed, self.grounding.title),
+                                action_fragments=args["action_fragments"])
+            self.global_words = args["words"]
+            self._rebuild()
+            self._load_priors()
+            self.journal.append("context", {"context": self.context, "words": self.global_words})
+        self.log.info("context", "done", **{k: self.context[k] for k in ("domain", "confidence", "evidence")})
+
+    # ------------------------------------------------------------ S3 baseline/plan ---
+    def _generate(self, words, include_generic=True, observed=()):
+        generated, _ = generate(self.model, observed_paths=observed, tried=self.tried,
+                                base_path=self.target.base_path, advisor_axes=words,
+                                techs=self._techs(), seclists_dir=self.params.seclists_dir,
+                                style_min_share=self.params.style_min_share, include_generic=include_generic)
+        return generated
+
+    def _baseline(self):
+        base = self.target.base_path
+        order = {normalize_path(base + item): i
+                 for i, item in enumerate(generic_paths(self.params.seclists_dir))}
+        batch = sorted((c for c in self._generate({}) if c.origin == "seclists"),
+                       key=lambda c: order.get(c.path, 1 << 30))
+        batch = batch[:max(0, min(self.params.baseline_batch, self.affordable()))]
+        sent, hits, _ = self._send(batch, None, None)
+        self.y_base = hits / sent if sent else 0.0
+        self.log.info("baseline", "done", sent=sent, hits=hits, y_base=round(self.y_base, 4))
+        self.journal.append("baseline", {"sent": sent, "hits": hits, "y_base": self.y_base})
+        self._checkpoint("baseline")
+
+    def _mark(self, path):
+        digest = path_hash(path)
+        if digest not in self.tried:
+            self.tried.add(digest)
+            self.tried_paths.append(path)
+
+    def _record(self, candidate, verdict, branch):
+        self._mark(candidate.path)
+        self.findings[candidate.path] = dict(verdict, branch=branch)
+        hit = verdict["verdict"] in HIT
+        self.ranker.update(candidate, hit)
+        if hit and candidate.path not in self.confirmed:
+            self.confirmed.append(candidate.path)
+        return hit
+
+    def _pool(self):
+        """Dispatch pool dùng chung cho cả phiên; đóng ở `finally` của `_locked`."""
+        if self._dispatch_pool is None:
+            self._dispatch_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="dispatch")
+        return self._dispatch_pool
+
+    def _inflight(self, http):
+        """Số fetch gối nhau: ép cấu hình, hoặc auto = concurrency(host) theo Little's law."""
+        base = self.params.inflight or http.concurrency(self.target.host)
+        return max(1, min(16, base))
+
+    def _send(self, batch, branch, decision, *, http=None, verifier=None, profile=None):
+        """Gửi và xác minh một batch. Fetch gối lên nhau trong cửa sổ `inflight` (Hướng B);
+        rate/budget/stop do engine giữ (mọi fetch vẫn qua http.fetch), verify/record tuần tự
+        dưới khóa và theo đúng thứ tự batch. Trả về (sent, hits, verdicts)."""
+        http, verifier = http or self.http, verifier or self.verifier
+        with self._verify:
+            verifier.plan([c.path for c in batch])
+        sent = hits = 0
+        verdicts = []
+        pending, cursor = deque(), 0
+
+        def fetch_task(url):
+            self.phase.value = "candidate"   # threading.local: đặt pha trên chính worker (vào `reserved`)
+            return http.fetch(url)
+
+        def submit_next():
+            nonlocal cursor
+            if cursor >= len(batch) or self.remaining() <= 3 or self.budget.stop_reason:
+                return False
+            candidate = batch[cursor]
+            cursor += 1
+            url = self.target.origin + quote(candidate.path)
+            # copy_context MỚI mỗi lần (Context.run không reentrant) để worker thừa kế
+            # runtime/telemetry/origin — thiếu nó, mọi giới hạn HTTP biến mất.
+            future = self._pool().submit(contextvars.copy_context().run, fetch_task, url)
+            pending.append((candidate, url, future))
+            return True
+
+        for _ in range(self._inflight(http)):
+            if not submit_next():
+                break
+        error = None
+        while pending:
+            candidate, url, future = pending.popleft()
+            try:
+                result = future.result()
+            except STOPS as exc:
+                error = error or exc
+                continue
+            if error is not None or not result.get("attempted"):
+                continue   # dừng/không gửi: không nạp thêm, drain nốt các future đã submit
+            sent += 1
+            with self._verify:
+                self.phase.value = "verify"
+                verdict = verifier.verify(url, result)
+            verdict.update(origin=candidate.origin, score=round(candidate.score, 4), requests_at=self.spent())
+            if profile:
+                verdict["profile"] = profile
+            row = [candidate.path, candidate.origin, candidate.group, list(candidate.words)]
+            with self._state:
+                if profile is None:
+                    self.journal.append("verdict", {"candidate": row, "verdict": verdict, "branch": branch,
+                                                    "decision": decision})
+                    hit = self._record(candidate, verdict, branch)
+                else:
+                    self._mark(candidate.path)
+                    hit = verdict["verdict"] in HIT
+            verdicts.append(verdict)
+            if hit:
+                hits += 1
+                self.log.info("finding", verdict["verdict"], path=candidate.path, profile=profile,
+                              status=verdict["status_code"], signals=verdict["signals"],
+                              origin=candidate.origin)
+            else:
+                self.log.debug("verdict", verdict["verdict"], path=candidate.path,
+                               status=verdict["status_code"], signals=verdict["signals"],
+                               baseline=verdict["baseline"])
+            submit_next()   # nạp lượt mới SAU verify, để inflight=1 thật sự tuần tự
+        if error is not None:
+            raise error
+        return sent, hits, verdicts
+
+    # ------------------------------------------------------------ branches -----------
+    def _new_branch(self, prefix, budget=0):
+        return {"prefix": prefix, "budget": budget, "spent": 0, "closed": None, "history": [],
+                "recent": [], "streak": 0, "replanned": False, "last_chance": False, "words": {},
+                "note": None, "signatures": [], "scores": {}}
+
+    def _prefixes(self):
+        """Cụm path có ít nhất một cấp dưới (prefix chain hoặc segment đầu)."""
+        counts = Counter(info.cluster for info in self.model.paths.values()
+                         if len(info.segments) >= 2 and info.cluster != "/")
+        return [p for p, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+    def _owner(self, path):
+        best = "/"
+        for branch in self.branches:
+            prefix = branch["prefix"]
+            if prefix != "/" and (path == prefix or path.startswith(prefix + "/")) and len(prefix) > len(best):
+                best = prefix
+        return best
+
+    def _candidates(self, branch):
+        unfetched = [p for p in self.observed if path_hash(p) not in self.tried]
+        words = {axis: list(dict.fromkeys(self.global_words.get(axis, []) + branch["words"].get(axis, [])))
+                 for axis in set(self.global_words) | set(branch["words"])}
+        pool = {c.path: c for c in self._generate(words, observed=unfetched)
+                if self._owner(c.path) == branch["prefix"]}
+        if branch["prefix"] != "/":
+            for item in generic_paths(self.params.seclists_dir)[:self.params.generic_per_branch]:
+                path = normalize_path(branch["prefix"] + "/" + item)
+                if path and path not in pool and path_hash(path) not in self.tried \
+                        and self._owner(path) == branch["prefix"]:
+                    pool[path] = Candidate(path, "seclists", "_generic", tuple(split_words(item)),
+                                           sources={"seclists"})
+        return list(pool.values())
+
+    def _decide(self, role, operation, allowed, state, default, *, branch=None, turn=None, **meta):
+        """Hỏi LLM (qua MCP), ghi cả hai lựa chọn, trả về quyết định được dùng."""
+        llm = None
+        started = time.monotonic()
+        raw = self.brain.ask(role, operation, {n: ROLE_TOOLS[role][n] for n in allowed}, state)
+        if raw is not None:
+            self.llm_latency = (self.llm_latency + [time.monotonic() - started])[-10:]
+            llm = self.tools.call(role, raw)
+            if llm is not None and llm["action"] not in allowed:
+                self.log.warning("tools", "denied", action=llm["action"], reason="not_valid_now")
+                llm = None
+        use_llm = llm is not None and self.params.rollout == "act"
+        used = llm if use_llm else default
+        deviates = bool(use_llm and (used["args"].get("skip") or used["args"].get("rewind")))
+        if use_llm and operation == "plan_write":
+            deviates = deviates or [r["prefix"] for r in used["args"]["branches"]] != \
+                [r["prefix"] for r in default["args"]["branches"]]
+        with self._state:
+            self.decisions += 1
+            number = f"{self.epoch}:{self.decisions}"
+            self.journal.append("decision", dict(meta, n=number, actor=role if branch is None else
+                                                 f"branch:{branch}", type=operation, branch=branch, turn=turn,
+                                                 source="llm" if use_llm else "code", used=used,
+                                                 llm_choice=llm, baseline_choice=default, deviates=deviates))
+        self.log.info("decision", operation, n=number, source="llm" if use_llm else "code", branch=branch,
+                      action=used["action"], why=used["why"], expected=used["expected"], args=used["args"])
+        return dict(used, source="llm" if use_llm else "code", n=number)
+
+    def _plan(self):
+        prefixes = self._prefixes()[:self.params.max_branches - 1] + ["/"]
+        self.branches = [self._new_branch(p) for p in prefixes]
+        share = max(0, self.affordable()) // len(self.branches)
+        default = {"action": "plan.write", "why": f"chia đều {share} request cho {len(prefixes)} nhánh",
+                   "expected": {}, "args": {"branches": [{"prefix": p, "budget": share} for p in prefixes],
+                                            "skip": []}}
+        state = {"playbook": ["grounding", "context", "plan", "fuzz endpoints", "fuzz params", "lessons"],
+                 "branches": [{"prefix": p, "observed": sum(self._owner(x) == p for x in self.observed)}
+                              for p in prefixes],
+                 "affordable_requests": self.affordable(), "y_base": self.y_base,
+                 "context": self.context, "technologies": self._techs(), "knowledge": self.priors,
+                 "observed_paths": self.observed[:80]}
+        plan = self._decide("planner", "plan_write", ["plan.write"], state, default)
+        wanted = {r["prefix"]: r["budget"] for r in plan["args"]["branches"] if r["prefix"] in prefixes}
+        order = list(wanted) + [p for p in prefixes if p not in wanted]
+        total = sum(wanted.get(p, share) for p in order) or 1
+        scale = min(1.0, max(0, self.affordable()) / total)
+        self.branches = [self._new_branch(p, int(wanted.get(p, share) * scale)) for p in order]
+        # Param là pha rẻ nhất và giá trị nhất (tham số thật trên endpoint crawl được: /register,
+        # /cart, bộ lọc collection...). KHÔNG cho planner LLM bỏ nó — run coolmate 20261129T002936Z
+        # bỏ "params" rồi đốt ~2000 request vào nhánh path 0-hit, báo cáo mất sạch tham số.
+        self.skip_stages = [s for s in plan["args"]["skip"] if s != "params"]
+        self.planned = True
+        self.log.info("plan", "branches", skip=self.skip_stages,
+                      branches=[{k: b[k] for k in ("prefix", "budget")} for b in self.branches])
+        self._checkpoint("plan")
+
+    def _close(self, branch, reason):
+        with self._state:
+            if branch["closed"]:
+                return
+            branch["closed"] = reason
+            left = max(0, branch["budget"] - branch["spent"])
+            open_branches = [b for b in self.branches if not b["closed"]]
+            for other in open_branches:   # trả ngân sách còn lại về hàng đợi
+                other["budget"] += left // len(open_branches)
+            self.journal.append("branch_closed", {"prefix": branch["prefix"], "reason": reason,
+                                                  "spent": branch["spent"], "returned": left})
+        self.log.info("branch", "closed", branch=branch["prefix"], reason=reason, spent=branch["spent"],
+                      returned=left)
+
+    def _open(self, prefix, reason):
+        """Mở nhánh nếu prefix là cha của dữ liệu đã thấy và còn chỗ."""
+        with self._state:
+            known = {b["prefix"] for b in self.branches}
+            seen = self.observed + self.confirmed
+            if prefix in known or prefix == "/" or len(self.branches) >= self.params.max_branches \
+                    or not any(p == prefix or p.startswith(prefix + "/") for p in seen):
+                return
+            share = max(0, self.affordable()) // (1 + sum(not b["closed"] for b in self.branches))
+            self.branches.append(self._new_branch(prefix, share))
+            self.journal.append("branch_open", {"prefix": prefix, "budget": share, "reason": reason})
+        self.log.info("branch", "opened", branch=prefix, budget=share, reason=reason)
+
+    def _pick(self, busy):
+        """Nhánh chưa chạy theo thứ tự kế hoạch, sau đó Thompson Beta(1, 9) (T-8.0)."""
+        free = [b for b in self.branches if not b["closed"] and b["prefix"] not in busy]
+        for branch in free:
+            if not branch["history"]:
+                return branch
+
+        def draw(branch):
+            hits = sum(t["rewarded"] for t in branch["history"])
+            sent = sum(t["sent"] for t in branch["history"])
+            return self.rng.betavariate(1 + hits, 9 + max(0, sent - hits))
+
+        return max(free, key=draw) if free else None
+
+    def agent_count(self):
+        """n_max = min(6, ceil(1 + r*L/b)), L đo từ các lượt LLM gần nhất."""
+        if self.params.agents:
+            return self.params.agents
+        if not self.llm_latency:
+            return 1   # không có thời gian "nghĩ" thì thêm agent chỉ xếp hàng chờ token
+        rate = float(self.config["http_rate_limit"])
+        latency = statistics.mean(self.llm_latency)
+        return max(1, min(6, math.ceil(1 + rate * latency / self.params.batch)))
+
+    def _loop(self):
+        """S4: hàng đợi nhánh; agent nào xong lượt thì nhả slot."""
+        busy, since_review = {}, 0
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="agent") as pool:
+            while True:
+                while len(busy) < self.agent_count() and not self.stop_reason:
+                    with self._state:
+                        if self.budget.stop_reason:
+                            self.stop_reason = "stopped_" + self.budget.stop_reason
+                        elif self.affordable() <= 0:
+                            self.stop_reason = None if busy else "budget_reserve"
+                            break
+                        elif self.turn >= self.params.max_turns:
+                            self.stop_reason = "max_turns"
+                        if self.stop_reason:
+                            break
+                        branch = self._pick({b["prefix"] for b in busy.values()})
+                        if branch is None:
+                            break
+                        self.turn += 1
+                        number = self.turn
+                    context = contextvars.copy_context()
+                    busy[pool.submit(context.run, self._turn, branch, number)] = branch
+                if not busy:
+                    break
+                done, _ = wait(list(busy), return_when=FIRST_COMPLETED)
+                for future in done:
+                    busy.pop(future)
+                    error = future.exception()
+                    if isinstance(error, HostUnavailable):
+                        self.stop_reason = str(error.args[0])
+                    elif isinstance(error, PipelineStopped):
+                        self.stop_reason = "stopped_" + str(error.args[0])
+                    elif error is not None:
+                        wait(list(busy))
+                        raise error
+                    since_review += 1
+                    self._checkpoint(f"turn_{self.turn}_{since_review}")
+                open_count = sum(not b["closed"] for b in self.branches)
+                if since_review >= max(3, open_count) and not busy and not self.stop_reason:
+                    since_review = 0
+                    self._review_plan()
+        if not self.stop_reason:
+            self.stop_reason = "all_branches_closed"
+
+    def _review_plan(self):
+        """Giữa các vòng: planner chuyển ngân sách, đóng/mở nhánh."""
+        if not self.brain.enabled or all(b["closed"] for b in self.branches):
+            return
+        default = {"action": "budget.allocate", "why": "giữ nguyên phân bổ", "expected": {},
+                   "args": {"budgets": {}, "close": [], "open": []}}
+        state = {"affordable_requests": self.affordable(), "confirmed": self.confirmed[-40:],
+                 "branches": [{"prefix": b["prefix"], "budget": b["budget"], "spent": b["spent"],
+                               "closed": b["closed"], "history": b["history"][-3:]} for b in self.branches]}
+        args = self._decide("planner", "budget", ["budget.allocate"], state, default, turn=self.turn)["args"]
+        for branch in [b for b in self.branches if not b["closed"]]:
+            if branch["prefix"] in args["budgets"]:
+                branch["budget"] = branch["spent"] + min(args["budgets"][branch["prefix"]],
+                                                         max(0, self.affordable()))
+            if branch["prefix"] in args["close"]:
+                self._close(branch, "planner")
+        for prefix in args["open"]:
+            self._open(prefix.rstrip("/"), "planner")
+
+    def _rank(self, branch, candidates):
+        """LLM chấm top 80 theo thứ tự tất định; chỉ nhận path có trong danh sách."""
+        if not self.brain.enabled:
+            return
+        with self._state:
+            ordered = sorted(candidates, key=lambda c: (-self.ranker.score(c), c.path))
+            top = [c.path for c in ordered if c.path not in self.ranker.llm_scores][:RANK_TOP]
+        if len(top) < 10:
+            return
+        default = {"action": "wordlist.rank", "why": "thứ tự S(c) không có P_LLM", "expected": {},
+                   "args": {"scores": {}}}
+        state = {"branch": branch["prefix"], "context": self.context, "candidates": top,
+                 "confirmed": self.confirmed[-30:]}
+        scores = self._decide("branch agent", "rank", ["wordlist.rank"], state, default,
+                              branch=branch["prefix"])["args"]["scores"]
+        with self._state:
+            for path in top:
+                if path in scores:
+                    self.ranker.llm_scores[path] = scores[path] / 10
+
+    def _turn(self, branch, number):
+        prefix = branch["prefix"]
+        with self._state:
+            room = min(branch["budget"] - branch["spent"], self.affordable())
+            if room > 0:
+                candidates = self._candidates(branch)
+        if room <= 0:
+            return self._close(branch, "branch_budget")
+        size = min(self.params.batch, room, len(candidates))
+        default = ({"action": "fuzz.endpoints", "why": f"{len(candidates)} candidate chưa thử",
+                    "expected": {}, "args": {"batch": size, "words": {}}} if candidates else
+                   {"action": "branch.complete", "why": "0 candidate chưa thử", "expected": {}, "args": {}})
+        with self._state:
+            state = {"your_branch": prefix,
+                     "other_branches": [b["prefix"] for b in self.branches if b is not branch],
+                     "budget_left": room, "y_base": self.y_base, "history": branch["history"][-3:],
+                     "critic_note": branch["note"], "candidates_available": len(candidates),
+                     "confirmed": [p for p in self.confirmed if self._owner(p) == prefix][-30:],
+                     "observed": [p for p in self.observed if self._owner(p) == prefix][:40],
+                     "cooccurring": self._cooccurring(prefix), "naming": self.model.style_for(prefix)}
+        allowed = ["fuzz.endpoints", "verify.calibrate", "branch.propose", "branch.complete"]
+        plan = self._decide("branch agent", "branch_turn", allowed, state, default, branch=prefix, turn=number)
+        if plan["action"] == "branch.complete":
+            return self._close(branch, "agent_complete" if plan["source"] == "llm" else "no_candidates")
+        if plan["action"] == "branch.propose":
+            self._open(plan["args"]["prefix"], "proposed_by:" + prefix)
+            # đề xuất không tốn lượt fuzz: lùi về default nhưng GIỮ n/source của quyết định này,
+            # vì _send (dòng dưới) và decision_result cần plan["n"]/plan["source"] (nếu không -> KeyError 'n').
+            plan = dict(default, n=plan["n"], source=plan["source"])
+            if plan["action"] == "branch.complete":
+                return self._close(branch, "no_candidates")
+        if plan["action"] == "verify.calibrate":
+            with self._verify:
+                self.verifier.recalibrate([prefix.rstrip("/") + "/"])
+            with self._state:
+                branch["history"].append({"sent": 0, "hits": 0, "rewarded": 0, "unstable": 0,
+                                          "expected_new_tp": None})
+            return None
+        with self._state:
+            if plan["args"]["words"]:
+                for axis, items in plan["args"]["words"].items():
+                    branch["words"][axis] = list(dict.fromkeys(branch["words"].get(axis, []) + items))[-60:]
+                candidates = self._candidates(branch)
+        if not candidates:
+            return self._close(branch, "no_candidates")
+        self._rank(branch, candidates)
+        with self._state:
+            room = max(0, min(plan["args"]["batch"], room, self.affordable()))
+            batch = self.ranker.select(candidates, room, rng=self.rng) if room else []
+            self.reserved_budget += len(batch)
+        try:
+            sent, hits, verdicts = self._send(batch, prefix, plan["n"])
+        finally:
+            with self._state:
+                self.reserved_budget -= len(batch)
+        with self._state:
+            # request của nhánh = candidate + lần lặp xác minh (control tính vào phần dự trữ)
+            cost = sent + sum(v["signals"].get("S4") is not None for v in verdicts)
+            branch["spent"] += cost
+            mine = {v["path"] for v in verdicts}
+            templates = Counter(template(p) for p in self.confirmed
+                                if self._owner(p) == prefix and p not in mine)
+            rewarded = 0
+            for verdict in verdicts:
+                if verdict["verdict"] in HIT:
+                    key = template(verdict["path"])
+                    templates[key] += 1
+                    rewarded += templates[key] <= self.params.template_k
+            result = {"sent": sent, "hits": hits, "rewarded": rewarded,
+                      "unstable": sum(v["verdict"] == "unstable" for v in verdicts),
+                      "expected_new_tp": plan["expected"].get("new_tp") if plan["source"] == "llm" else None}
+            branch["history"].append(result)
+            branch["recent"] = (branch["recent"] + [{k: v.get(k) for k in
+                                ("path", "status_code", "content_length", "verdict")} for v in verdicts])[-50:]
+            self.journal.append("decision_result", {"n": plan["n"], "branch": prefix, "requests": cost, **result})
+            self.log.info("branch", "turn", branch=prefix, turn=number, requests=cost,
+                          budget_left=self.remaining(), **result)
+            self._rebuild()
+            for found in self._prefixes():
+                if any(p.startswith(found + "/") for p in self.confirmed):
+                    self._open(found, "feedback")
+            signature = json.dumps([plan["args"]["words"], plan["args"]["batch"]], sort_keys=True)
+            branch["signatures"] = (branch["signatures"] + [signature])[-3:]
+        if sent == 0:
+            return self._close(branch, "nothing_sent")
+        self._review(branch, plan["n"])
+        return None
+
+    def _cooccurring(self, prefix):
+        if self.graph is None:
+            return []
+        words = split_words(prefix)
+        try:
+            return self.graph.cooccur(words[-1]) if words else []
+        except Exception:
+            self.log.exception("graph", "read_failed")
+            return []
+
+    def _review(self, branch, decision):
+        found = critic.signals(branch["history"], branch["recent"], self.y_base)
+        recent = branch["history"][-3:]
+        if len(branch["signatures"]) == 3 and len(set(branch["signatures"])) == 1 \
+                and not sum(t["hits"] for t in recent):
+            found.append({"signal": "repeated_call", "value": 3})
+        level, branch["streak"] = critic.tier(found, branch["streak"], branch["replanned"])
+        if any(s["signal"] == "repeated_call" for s in found) and level in ("green", "yellow"):
+            level = "red" if branch["replanned"] else "orange"
+        branch["note"] = found or None
+        if found:
+            self.journal.append("critic", {"prefix": branch["prefix"], "tier": level, "signals": found})
+            self.log.info("critic", level, branch=branch["prefix"], signals=found)
+        if any(s["signal"] == "uniform_response" for s in found):
+            with self._verify:
+                self.verifier.recalibrate(sorted({parent_dir(v["path"]) for v in branch["recent"]}))
+            branch["recent"] = []
+        if branch["last_chance"] and level != "green":
+            return self._close(branch, "critic_red")
+        branch["last_chance"] = False
+        if level not in ("orange", "red"):
+            return None
+        if level == "orange":
+            default = {"action": "plan.revise", "why": "tín hiệu kéo dài: hiệu chỉnh lại baseline",
+                       "expected": {}, "args": {"decision": "replan", "words": {}, "recalibrate": True,
+                                                "rewind": None,
+                                                "hypotheses": ["baseline sai", "nhánh thật sự ít endpoint"]}}
+        else:
+            default = {"action": "plan.revise", "why": "đã re-plan mà vẫn kém: đóng nhánh", "expected": {},
+                       "args": {"decision": "close", "words": {}, "recalibrate": False, "rewind": None,
+                                "hypotheses": []}}
+        history = []
+        if self.graph is not None:
+            try:
+                history = self.graph.decision_history(branch["prefix"])[-5:]
+            except Exception:
+                self.log.exception("graph", "read_failed")
+        state = {"branch": branch["prefix"], "tier": level, "signals": found, "history": branch["history"][-5:],
+                 "words_so_far": branch["words"], "y_base": self.y_base, "past_decisions": history,
+                 "rewinds_left": self.params.max_rewind - self.rewinds,
+                 "confirmed": [p for p in self.confirmed if self._owner(p) == branch["prefix"]][-30:]}
+        args = self._decide("planner", "critic_" + level, ["plan.revise"], state, default,
+                            branch=None, tier=level, triggered_by=decision)["args"]
+        if args["decision"] == "close":
+            return self._close(branch, "critic_" + level)
+        with self._state:
+            for axis, items in args["words"].items():
+                branch["words"][axis] = list(dict.fromkeys(branch["words"].get(axis, []) + items))[-60:]
+            rewind = args["rewind"] and self.rewinds < self.params.max_rewind
+            if rewind:
+                self.rewinds += 1
+        if args["recalibrate"]:
+            with self._verify:
+                self.verifier.recalibrate([branch["prefix"].rstrip("/") + "/"])
+        if rewind:
+            self.log.info("plan", "rewind", stage="context", count=self.rewinds)
+            self._infer_context()
+        branch["last_chance"] = level == "red"   # đỏ: đúng một batch cuối
+        branch["replanned"], branch["streak"], branch["signatures"] = True, 0, []
+        return None
+
+    # ------------------------------------------------------------ F-9 auth -----------
+    def _differential(self):
+        """Mỗi credential: gọi lại endpoint 401/403, rồi fuzz một batch dưới các prefix đó."""
+        if not self.profiles or self.budget.stop_reason:
+            return
+        closed = sorted(p for p, f in self.findings.items() if f["verdict"] == "auth_required")
+        verified = sorted(p for p, f in self.findings.items() if f["verdict"] == "verified")
+        for profile in self.profiles:
+            if profile.name in self.auth_done or self.remaining() <= 10:
+                continue
+            try:
+                profile.headers()
+            except AuthError as exc:
+                self.log.error("auth", "profile_unusable", profile=profile.name, reason=str(exc))
+                self.journal.append("auth_unusable", {"profile": profile.name, "reason": str(exc)})
+                continue
+            self.auth_done.append(profile.name)
+            engine = self._new_engine(credentials=profile.headers, label=profile.name, rate_factor=0.5)
+            http = _Journaled(self, engine, kind="auth")
+            verifier = self._new_verifier(http)
+            expired = False
+            for path in (closed + verified)[:40]:
+                if self.remaining() <= 6:
+                    break
+                response = http.fetch(self.target.origin + quote(path))
+                status = response.get("status_code")
+                if status == 401 and path in verified:   # vốn mở khi ẩn danh mà nay 401
+                    try:
+                        expired = not profile.refresh()
+                    except AuthError:
+                        expired = True
+                    if expired:
+                        self.log.error("auth", "expired", profile=profile.name, path=path)
+                        break
+                    response = http.fetch(self.target.origin + quote(path))
+                    status = response.get("status_code")
+                anonymous = self.findings[path]["status_code"]
+                row = {"profile": profile.name, "path": path, "anonymous": anonymous, "authenticated": status}
+                self.auth_results.append(row)
+                self.journal.append("auth_diff", row)
+                if status == 200 and anonymous in (401, 403):
+                    self.log.info("finding", "auth_unlocked", **row)
+                if status == 200:
+                    try:
+                        keys = json.loads(response.get("body") or "")
+                    except ValueError:
+                        continue
+                    for key in keys if isinstance(keys, dict) else ():
+                        self.grounding.add_parameter(key, "auth_json", path)
+            if not expired and closed and self.affordable() > 0:
+                pool = [Candidate(normalize_path(p + "/" + item), "feedback", "_auth",
+                                  tuple(split_words(item)), sources={"feedback"})
+                        for p in closed[:5] for item in generic_paths(self.params.seclists_dir)[:60]
+                        if normalize_path(p + "/" + item)]
+                pool = [c for c in pool if path_hash(c.path) not in self.tried]
+                batch = self.ranker.select(pool, min(self.params.auth_batch, self.affordable()), rng=self.rng)
+                _sent, _hits, verdicts = self._send(batch, None, None, http=http, verifier=verifier,
+                                                    profile=profile.name)
+                for verdict in verdicts:
+                    if verdict["verdict"] in HIT:
+                        row = {"profile": profile.name, "path": verdict["path"], "anonymous": None,
+                               "authenticated": verdict["status_code"]}
+                        self.auth_results.append(row)
+                        self.journal.append("auth_diff", row)
+                        self.confirmed.append(verdict["path"])   # đưa lại vào mô hình
+            self._rebuild()
+            self._checkpoint("auth_" + str(len(self.auth_done)))
+
+    # ------------------------------------------------------------ S5 parameters ------
+    def _parameters(self):
+        if self.grounding is None or self.parameters_done:
+            return
+        if self.budget.stop_reason or self.remaining() <= 6 or self.engine.host_state(self.target.host) \
+                not in (None, "scanning"):
+            self.log.warning("params", "skipped", remaining=self.remaining())
+            return
+        self.phase.value = "crawl_check"
+        crawled = [p for p in self.crawled_ok
+                   if p in self.grounding.signatures
+                   and not self.verifier.matches_fallback(p, self.grounding.signatures[p])]
+        verified = [p for p, f in sorted(self.findings.items(), key=lambda kv: -kv[1].get("score", 0))
+                    if f["verdict"] == "verified" and f["status_code"] == 200]
+        endpoints = plan_parameter_endpoints(crawled, verified, self.grounding.endpoint_parameters)
+        self.parameters_done = True
+        self.phase.value = "parameter"
+        names = sorted(self.grounding.parameters) + lexicon()["parameter_seeds"]
+        prober = ParameterProber(self.http, self.target.origin,
+                                 max_requests=max(0, min(self.params.param_max_requests, self.remaining() - 2)),
+                                 max_endpoints=self.params.param_endpoints)
+        found = prober.probe(endpoints, self.grounding.endpoint_parameters, names)
+        for item in found:
+            self.journal.append("parameter", item)
+            self.log.info("finding", "parameter", **item)
+        self.parameters.extend(found)
+        self.log.info("params", "done", endpoints=len(endpoints), found=len(found), requests=prober.requests)
+
+    # ------------------------------------------------------------ S6 lessons ---------
+    def _lessons(self):
+        if not self.brain.enabled or self.graph is None or not self.branches:
+            return
+        default = {"action": "lessons.write", "why": "không dùng LLM", "expected": {}, "args": {"lessons": []}}
+        state = {"technologies": self._techs(), "context": self.context, "confirmed": self.confirmed[-80:],
+                 "branches": [{"prefix": b["prefix"], "closed": b["closed"], "history": b["history"]}
+                              for b in self.branches]}
+        args = self._decide("planner", "lessons", ["lessons.write"], state, default)["args"]
+        self.lessons = args["lessons"]   # được kiểm bằng truy vấn sau khi graph đã đồng bộ
+
+    def _sync_graph(self):
+        if self.graph is None or not (self.output / "report.json").is_file():
+            return
+        try:
+            report = json.loads((self.output / "report.json").read_text(encoding="utf-8"))
+            proposed = report.pop("lessons_proposed", [])
+            self._write_report(dict(report, lessons=[]))
+            sync_run(self.graph, self.output)
+            proven = []
+            for lesson in proposed:
+                if self.graph.proves(lesson):
+                    proven.append(lesson)
+                else:
+                    self.log.warning("graph", "lesson_rejected", reason="query_returned_no_row", lesson=lesson)
+            self._write_report(dict(report, lessons=proven, lessons_proposed=proposed))
+            nodes, edges = sync_run(self.graph, self.output)
+            self.log.info("graph", "synced", nodes=nodes, edges=edges, lessons=len(proven))
+        except Exception:
+            self.log.exception("graph", "sync_failed", hint="chạy lại lệnh `graph sync`")
+
+    # ------------------------------------------------------------ checkpoint ---------
+    _SAVED = ("observed", "crawled_ok", "confirmed", "branches", "y_base", "turn", "planned", "context",
+              "global_words", "skip_stages", "rewinds", "auth_done", "auth_results", "priors")
+
+    def _checkpoint(self, name):
+        with self._verify, self._state:
+            state = {key: getattr(self, key) for key in self._SAVED}
+            state.update(requests_total=self.spent(), grounding=self.grounding.export_state(),
+                         aux_words=sorted(self.aux_words), grounded_words=sorted(self.grounded_words),
+                         tried_paths=self.tried_paths,
+                         findings=[f for _, f in sorted(self.findings.items())],
+                         ranker=self.ranker.export_state(), kg_prior=sorted(
+                             [w, h, t] for w, (h, t) in self.ranker.kg_prior.items()),
+                         llm_scores=sorted([p, s] for p, s in self.ranker.llm_scores.items()),
+                         verifier=self.verifier.export_state())
+            try:
+                self.journal.checkpoint(name, state)
+            except ValueError as exc:
+                self.journal.append("checkpoint_refused", {"name": name, "reason": str(exc.args[0])})
+                self.log.warning("journal", "checkpoint_refused", name=name, reason=str(exc.args[0]))
+
+    def _restore(self, records, start):
+        first = records[0]
+        if first["kind"] != "session_start":
+            raise JournalCorrupt("chain_broken")
+        if first["payload"].get("target_digest") != start["target_digest"]:
+            raise SessionRefused("target_changed_on_resume")
+        if first["payload"].get("budget") != start["budget"]:
+            raise SessionRefused("budget_changed_on_resume")
+        if any(r["kind"] == "session_end" for r in records):
+            self.log.info("session", "already_finished")
+            return json.loads((self.output / "report.json").read_text(encoding="utf-8"))
+        self.epoch = 2 + sum(r["kind"] == "session_resume" for r in records)
+        last = max((i for i, r in enumerate(records) if r["kind"] == "checkpoint"), default=None)
+        if last is not None:
+            state = load_checkpoint(self.output, records[last])
+            self.requests_offset = state["requests_total"]
+            self.grounding = GroundingResult.import_state(state["grounding"])
+            for key in self._SAVED:
+                setattr(self, key, state[key])
+            self.aux_words, self.grounded_words = set(state["aux_words"]), set(state["grounded_words"])
+            for path in state["tried_paths"]:
+                self._mark(path)
+            self.findings = {f["path"]: f for f in state["findings"]}
+            self._rebuild()
+            self.ranker.import_state(state["ranker"])
+            self.ranker.kg_prior = {w: (h, t) for w, h, t in state["kg_prior"]}
+            self.ranker.llm_scores = dict(state["llm_scores"])
+            self.verifier_state = state["verifier"]
+        pending, spent = {}, self.requests_offset
+        for index, record in enumerate(records):
+            kind, payload = record["kind"], record["payload"]
+            after = last is None or index > last
+            if kind == "reserved":
+                pending[payload["id"]] = payload
+                if payload["kind"] in ("grounding", "browser"):
+                    self.skip_grounding.add(payload["path"])
+                if payload["kind"] == "candidate":
+                    self._mark(payload["path"])
+                if payload["kind"] == "parameter":
+                    self.parameters_done = True   # pha parameter không chạy lại
+            elif kind in ("measured", "released"):
+                pending.pop(payload["id"], None)
+                spent = max(spent, payload.get("requests_total", 0))
+            elif kind == "parameter":
+                self.parameters.append(payload)
+            elif kind == "verdict" and after and self.ranker is not None:
+                path, origin, group, words = payload["candidate"]
+                self._record(Candidate(path, origin, group, tuple(words)), payload["verdict"], payload["branch"])
+        self.interrupted = [{k: p[k] for k in ("id", "kind", "path")} for p in pending.values()]
+        self.requests_offset = spent + len(pending)   # reserve chưa đo được tính là đã gửi
+        return None
+
+    # ------------------------------------------------------------ report -------------
+    def _write_report(self, report):
+        (self.output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str),
+                                                 encoding="utf-8")
+        (self.output / "report.md").write_text(render_markdown(report), encoding="utf-8")
+
+    def _finish(self):
+        verified = [f for _, f in sorted(self.findings.items()) if f["verdict"] == "verified"]
+        auth = [f for _, f in sorted(self.findings.items()) if f["verdict"] == "auth_required"]
+        records_path = self.output / "journal.jsonl"
+        records = [json.loads(line) for line in records_path.read_text(encoding="utf-8").splitlines()]
+        metrics = host_metrics(records, total_requests=self.spent(), grounded_words=self.grounded_words,
+                               ground_truth=self.ground_truth, crawled=self.crawled_ok)
+        endpoint_params = self.grounding.endpoint_parameters if self.grounding else {}
+        crawled_endpoints = [{"path": p, "params": sorted(endpoint_params.get(p, ()))}
+                             for p in self.crawled_ok if _is_dynamic(p)]
+        report = {"host": f"{self.target.host}", "port": self.target.port, "target": self.target.url,
+                  "mode": self.authorization.kind, "rollout": self.params.rollout,
+                  "stop_reason": self.stop_reason, "requests": self.spent(), "turns": self.turn,
+                  "epoch": self.epoch, "y_base": self.y_base,
+                  "tech": self._techs() if self.grounding else [], "context": self.context,
+                  "verified": verified, "auth_required": auth, "auth_differential": self.auth_results,
+                  "crawled": self.crawled_ok, "crawled_endpoints": crawled_endpoints,
+                  "parameters": self.parameters, "interrupted": self.interrupted,
+                  "metrics": metrics, "skipped_stages": self.skip_stages,
+                  "branches": [{k: b[k] for k in ("prefix", "budget", "spent", "closed", "history", "words")}
+                               for b in self.branches],
+                  "llm": {"calls": self.brain.calls, "failures": self.brain.failures},
+                  "proxy_switches": dict(self.router.switches) if self.router else {},
+                  "engine": self.engine.snapshot(), "lessons": [], "lessons_proposed": self.lessons}
+        self._write_report(report)
+        self.journal.append("session_end", {"stop_reason": self.stop_reason, "requests": self.spent(),
+                                            "metrics": metrics})
+        self.log.info("session", "end", stop_reason=self.stop_reason, requests=self.spent(),
+                      verified=len(verified), hit_rate=metrics["hit_rate"])
+        return report
+
+
+def render_markdown(report):
+    lines = ["# Báo cáo Sentinel", "", f"- Target: `{report['target']}` (mode `{report['mode']}`)",
+             f"- Lý do dừng: `{report['stop_reason']}`; request: {report['requests']}; lượt: {report['turns']}",
+             f"- LLM: {report['llm']['calls']} lời gọi, {report['llm']['failures']} lỗi",
+             f"- Công nghệ: {', '.join(report['tech']) or '-'}; domain nghiệp vụ: "
+             f"{report['context'].get('domain') or '-'}", ""]
+    for title, key in (("Endpoint đã xác minh", "verified"), ("Endpoint cần quyền (401/403)", "auth_required")):
+        lines += [f"## {title}", ""]
+        lines += [f"- `{f['path']}` ({f['status_code']}, nhánh `{f['branch'] or 'baseline'}`)"
+                  for f in report[key]] or ["- (không có)"]
+        lines.append("")
+    if report["auth_differential"]:
+        lines += ["## So sánh theo credential", "", "| Profile | Path | Ẩn danh | Có auth |", "|---|---|---|---|"]
+        lines += [f"| {r['profile']} | `{r['path']}` | {r['anonymous'] or '-'} | {r['authenticated']} |"
+                  for r in report["auth_differential"]]
+        lines.append("")
+    lines += ["## Parameter", ""]
+    lines += [f"- `{p['endpoint']}?{p['name']}=`" for p in report["parameters"]] or ["- (không có)"]
+    lines += ["", "## Đường dẫn động crawl được", ""]
+    lines += [f"- `{e['path']}`" + (f" — tham số: {', '.join(e['params'])}" if e["params"] else "")
+              for e in report.get("crawled_endpoints", [])] or ["- (không có)"]
+    lines += ["", "## Nhánh", "", "| Prefix | Ngân sách | Đã dùng | Lượt | Đóng vì |", "|---|---|---|---|---|"]
+    lines += [f"| `{b['prefix']}` | {b['budget']} | {b['spent']} | {len(b['history'])} | {b['closed'] or '-'} |"
+              for b in report["branches"]]
+    if report["lessons"]:
+        lines += ["", "## Bài học (đã chứng minh bằng truy vấn)", ""]
+        lines += [f"- ({x['kind']}) {x['text']}" for x in report["lessons"]]
+    lines += ["", "## Chỉ số", "", "| Chỉ số | Giá trị |", "|---|---|"]
+    lines += [f"| {k} | {v} |" for k, v in report["metrics"].items() if isinstance(v, (int, float))]
+    lines.append("")
+    return "\n".join(lines)

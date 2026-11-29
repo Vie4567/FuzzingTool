@@ -56,6 +56,13 @@ class RuntimeBudget:
         self.recovery = None
         self.recovery_candidate = None
         self._durable_stop = None
+        # Pipeline v2 capability (src/engine/authorization.py); private, never
+        # from JSON config or SharedState. Legacy transports ignore it.
+        self.execution_authorization = None
+        # Pipeline v2 per-host stop policy (docs/pipeline_v2_p0_stop_policy.md):
+        # callable(status, headers) -> global stop reason or None. Private; set
+        # only by engine_session. None keeps the legacy stop rules below.
+        self.response_policy = None
 
     def check(self):
         if not self.stop_reason and time.monotonic() >= self.deadline:
@@ -107,7 +114,11 @@ class RuntimeBudget:
             self.next_start = reserved_at + 1 / self.rate
 
     def response(self, status, headers=None):
-        if status in {401, 403, 407, 429}:
+        if self.response_policy is not None:
+            reason = self.response_policy(status, headers)
+            if reason:
+                self.stop_reason = reason
+        elif status in {401, 403, 407, 429}:
             self.stop_reason = f"http_{status}"
         elif any(str(key).lower() == "retry-after" for key in (headers or {})):
             self.stop_reason = "retry_after"

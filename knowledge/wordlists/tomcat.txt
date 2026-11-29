@@ -1,0 +1,22 @@
+# Apache Tomcat — manager, ví dụ, path mặc định
+/manager/
+/manager/html
+/manager/status
+/manager/text
+/manager/text/list
+/manager/jmxproxy
+/host-manager/
+/host-manager/html
+/examples/
+/examples/servlets/
+/examples/jsp/
+/examples/jsp/snp/snoop.jsp
+/examples/servlets/servlet/SessionExample
+/docs/
+/sample/
+/webdav/
+/jolokia/
+/jolokia/list
+/status
+/server-status
+/RELEASE-NOTES.txt

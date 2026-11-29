@@ -103,6 +103,10 @@ class ScopedReconTransport:
     def redact(self, value):
         return sanitize_for_log({"headers": self.headers, "payload": value})["payload"]
 
+    def _connection_handlers(self):
+        """Socket-level handlers; v2 overrides this to pin resolved IPs."""
+        return [HTTPSHandler(context=self.ssl_context)]
+
     def public_settings(self):
         def display(origin):
             scheme, host, port = origin
@@ -127,7 +131,7 @@ class ScopedReconTransport:
         headers = _validate_headers(headers)
         outgoing = Request(request.full_url, data=request.data, headers=headers, method=method)
         handlers = [ProxyHandler({}), _ScopeGuard(self._origins), _NoRedirect(),
-                    HTTPSHandler(context=self.ssl_context)]
+                    *self._connection_handlers()]
         if cookie_jar is not None and include_auth:
             handlers.append(HTTPCookieProcessor(cookie_jar))
         # A separate opener per call avoids mutable cookie/handler state being

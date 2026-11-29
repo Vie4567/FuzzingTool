@@ -1,8 +1,16 @@
+# FastAPI — tài liệu OpenAPI, health, path thường gặp
 /docs
+/docs/oauth2-redirect
 /redoc
 /openapi.json
-/.env
-/requirements.txt
+/api/v1/openapi.json
+/api/
 /api/v1/
 /health
+/healthz
+/readiness
+/liveness
+/metrics
+/.env
+/requirements.txt
 /.git/config
