@@ -111,7 +111,7 @@ $env:B32B_EVIDENCE_DIR = Join-Path $PWD ('output_samples/diagnostics/b32b_local_
 .\.venv\Scripts\python.exe scripts/run_coordinator_scan.py --target https://<authorized> --check
 ```
 
-Scripts that send real traffic need explicit authorization from the user and a named target: `run_coordinator_scan.py` without `--check`, `run_proxy_http_check.py`, `run_connection_diagnostic.py`, `import_proxyscrape_candidates.py`, and the root-level `test_recon_real.py`, `test_recon_target.py`, `test_wordlist_real.py` and `test_modules.py`.
+Scripts that send real traffic need explicit authorization from the user and a named target: `run_coordinator_scan.py` without `--check`, `run_proxy_http_check.py`, `run_connection_diagnostic.py` and `import_proxyscrape_candidates.py`.
 
 ## Coding Conventions
 

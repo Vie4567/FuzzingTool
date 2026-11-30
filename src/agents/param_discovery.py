@@ -6,11 +6,9 @@ Tìm parameter ẩn trên các endpoint HTTP 200 tự chủ:
 - Lập luận chọn tool/option & giải trình kết quả.
 """
 
-import json
 import logging
 import re
-from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 from urllib.parse import urljoin, urlsplit
 
 from src.coordinator.logger import (
@@ -26,7 +24,8 @@ from src.coordinator.logger import (
 from src.agents.base_agent import BaseAutonomousAgent
 from src.agents.param_assembler import ParameterAssembler
 from src.tools.registry import default_registry
-from src.tools.parameter_verification import verify_parameters, parameter_options_from_config
+# parameter_options_from_config được graph.py và test import lại từ module này.
+from src.tools.parameter_verification import verify_parameters, parameter_options_from_config  # noqa: F401
 from src.coordinator.llm_logging import sanitize_for_log
 
 logger = logging.getLogger(__name__)

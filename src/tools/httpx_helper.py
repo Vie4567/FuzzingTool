@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from src.tools.base_helper import BaseToolHelper, ToolResult
 
@@ -19,7 +19,7 @@ class HttpxToolHelper(BaseToolHelper):
     """Tool Helper chuyên trách đóng gói và thực thi HTTPX CLI."""
 
     def __init__(self):
-        self.knowledge = self._load_knowledge()
+        self.knowledge = self._load_knowledge("httpx_knowledge.json")
         super().__init__(
             name="httpx_probing_tool",
             description="Thăm dò HTTP tốc độ cao (-sc, -title, -td, -server, -location, -favicon, -follow-redirects). Bóc tách Status Code, Title, Web Server và Tech Stack.",
@@ -32,16 +32,6 @@ class HttpxToolHelper(BaseToolHelper):
                 "favicon": "bool (bật -favicon mmh3 hash)",
             },
         )
-
-    def _load_knowledge(self) -> dict:
-        kb_path = Path("knowledge/tools/httpx_knowledge.json")
-        if kb_path.exists():
-            try:
-                with open(kb_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.warning(f"Không thể đọc httpx_knowledge.json: {e}")
-        return {}
 
     def _build_cli_command(self, target_url: str, kwargs: Dict[str, Any], output_json: str) -> List[str]:
         cmd = ["httpx", "-u", target_url, "-json", "-o", output_json, "-silent"]
@@ -65,13 +55,7 @@ class HttpxToolHelper(BaseToolHelper):
         start_time = time.time()
         target_url = kwargs.get("target_url", "")
         if not target_url:
-            return ToolResult(
-                success=False,
-                tool_name=self.name,
-                result_data={},
-                error_message="Thiếu target_url.",
-                execution_time=time.time() - start_time,
-            )
+            return self._input_error("Thiếu target_url.", start_time)
 
         httpx_path = shutil.which("httpx")
         if httpx_path:

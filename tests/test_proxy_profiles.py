@@ -12,7 +12,7 @@ import ssl
 import threading
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 from urllib.request import HTTPSHandler, Request
 
 from src.tools.proxy_profiles import ProxyProfilePool

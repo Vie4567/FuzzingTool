@@ -139,5 +139,5 @@ class BaseAutonomousAgent:
                 "data_json": json.dumps(extracted_data, ensure_ascii=False, indent=2),
             }, component=self.agent_name, operation="generate_justification")
             return res.content.strip()
-        except Exception as exc:
+        except Exception:
             return f"[{self.agent_name}] Đã hoàn thành thu thập dữ liệu mục tiêu với {len(execution_history)} tool invocations."

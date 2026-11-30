@@ -232,7 +232,8 @@ def check_markdown(env, md):
             if header == ["Trường", "Giá trị", "Nguồn"]:
                 path = unspan(cells[2])
                 need(cells[1] == render(env, path), f"markdown value differs from JSON at {path}")
-                paths.add(path); checked += 1
+                paths.add(path)
+                checked += 1
             elif header[0] == "JSON path":
                 path = unspan(cells[0])
                 paths.add(path)
@@ -528,7 +529,8 @@ def m_cross_origin(art):
     env["origins"][0]["endpoint_index"]["endpoints"] += 1
 
 
-def m_total(art): art["env"]["accounting"]["total"]["reserved"] += 1
+def m_total(art):
+    art["env"]["accounting"]["total"]["reserved"] += 1
 
 
 def m_recon_dropped(art):
@@ -542,13 +544,15 @@ def m_recon_dropped(art):
 
 def m_unknown_zero(art):
     acc = art["env"]["accounting"]
-    acc["total"]["outcome_unknown"] = 0; acc["total"]["attempt_unknown"] = 0
+    acc["total"]["outcome_unknown"] = 0
+    acc["total"]["attempt_unknown"] = 0
     acc["unknown_sequences"] = {"attempt_unknown": [], "outcome_unknown": []}
     if acc["telemetry_http"]["total_requests"] is None:
         acc["telemetry_http"]["total_requests"] = acc["telemetry_http"]["known_requests"]
 
 
-def m_discovered(art): art["env"]["discovered_only_origins"][0]["executed"] = True
+def m_discovered(art):
+    art["env"]["discovered_only_origins"][0]["executed"] = True
 
 
 def m_promote(art):
@@ -563,17 +567,20 @@ def m_severity(art):
 
 def m_level(art):
     _, _, e = first(art["env"], lambda e: (e["soft404"] or {}).get("classification") in ("inconclusive", "not_checked"))
-    e["soft404"]["classification"] = "genuine_distinct"; e["soft404"]["evidence_basis"] = "rederived"
+    e["soft404"]["classification"] = "genuine_distinct"
+    e["soft404"]["evidence_basis"] = "rederived"
 
 
 def m_variant_merged(art):
     origin = art["env"]["origins"][0]
-    origin["endpoints"].pop(); origin["endpoint_index"]["endpoints"] -= 1
+    origin["endpoints"].pop()
+    origin["endpoint_index"]["endpoints"] -= 1
 
 
 def m_double_count(art):
     origin = art["env"]["origins"][0]
-    origin["endpoints"].append(deepcopy(origin["endpoints"][0])); origin["endpoint_index"]["endpoints"] += 1
+    origin["endpoints"].append(deepcopy(origin["endpoints"][0]))
+    origin["endpoint_index"]["endpoints"] += 1
 
 
 def m_secret(art):
@@ -583,20 +590,24 @@ def m_secret(art):
 
 def m_other_report(art):
     other = sha256(b"another session").hexdigest()
-    art["env"]["source"]["report_digest"] = other; art["env"]["report_v1"]["digest"] = other
+    art["env"]["source"]["report_digest"] = other
+    art["env"]["report_v1"]["digest"] = other
 
 
 def m_markdown_number(art):
     lines = art["md"].splitlines()
     i = next(i for i, l in enumerate(lines) if l.startswith("| `accounting.total` |"))
-    cells = lines[i].split("|"); cells[2] = f" {int(cells[2]) + 1} "
-    lines[i] = "|".join(cells); art["md"] = "\n".join(lines) + "\n"
+    cells = lines[i].split("|")
+    cells[2] = f" {int(cells[2]) + 1} "
+    lines[i] = "|".join(cells)
+    art["md"] = "\n".join(lines) + "\n"
 
 
 def m_markdown_row_dropped(art):
     lines = art["md"].splitlines()
     i = next(i for i, l in enumerate(lines) if l.startswith("| `origins[0].endpoints[0]` |"))
-    del lines[i]; art["md"] = "\n".join(lines) + "\n"
+    del lines[i]
+    art["md"] = "\n".join(lines) + "\n"
 
 
 def m_headers_as_arrivals(art):
@@ -605,7 +616,8 @@ def m_headers_as_arrivals(art):
 
 
 def m_source_changed(art):
-    cp = art["checkpoints"][-1]; cp["raw"] = cp["raw"] + b" "
+    cp = art["checkpoints"][-1]
+    cp["raw"] = cp["raw"] + b" "
 
 
 def m_unknown_laundered(art):
@@ -613,7 +625,8 @@ def m_unknown_laundered(art):
     acc = art["env"]["accounting"]
     for row in [acc["total"]] + acc["by_phase"] + acc["by_kind"] + acc["by_origin"] + \
             [p for o in acc["by_origin"] for p in o["by_phase"]]:
-        row["measured"] += row["outcome_unknown"]; row["outcome_unknown"] = 0
+        row["measured"] += row["outcome_unknown"]
+        row["outcome_unknown"] = 0
     acc["unknown_sequences"]["outcome_unknown"] = []
 
 

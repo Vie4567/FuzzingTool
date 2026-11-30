@@ -22,7 +22,7 @@ Deliberately NOT done: concurrency (one request at a time).
 from dataclasses import asdict, dataclass, field
 
 from .grounding import GroundingParams
-from .session import DiscoverySession, _collapse
+from .session import DiscoverySession
 
 
 @dataclass(frozen=True)
@@ -83,10 +83,6 @@ def drive(session):
     session.probe_parameters()
 
 
-def collapse_by_template(observations, fetched, keep):
-    return _collapse(observations, fetched, keep)
-
-
 def _public_params(params):
     data = asdict(params)
     data.pop("seclists_dir", None)
@@ -94,7 +90,7 @@ def _public_params(params):
 
 
 def render_markdown(report):
-    lines = [f"# Báo cáo discovery v2", "", f"- Target: `{report['target']}` (mode `{report['mode']}`)",
+    lines = ["# Báo cáo discovery v2", "", f"- Target: `{report['target']}` (mode `{report['mode']}`)",
              f"- Lý do dừng: `{report['stop_reason']}`; dừng host: `{report['host_stop_reason']}`",
              f"- Request đã gửi: {report['http_dispatches']} "
              f"(grounding {report['requests']['grounding']}, candidate {report['requests']['candidates']}, "

@@ -335,7 +335,6 @@ class OriginFullGraphHttpTests(FullGraphLab, unittest.TestCase):
             state['origin_policies'] = deepcopy(state['origin_policies'])
             state['origin_policies'][self.b]['rules'] = state['origin_policies'][self.b]['rules'][:-1]
             return original(local, state, agent_class)
-        before = None
         with patch.object(LocalOriginTest, 'parameters', tampered):
             self.run_graph()
         self.check_common()

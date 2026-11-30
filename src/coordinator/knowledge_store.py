@@ -21,7 +21,6 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +50,6 @@ class KnowledgeStore:
 
         self.lessons_file = self.base_dir / "lessons_learned.json"
         self.patterns_file = self.base_dir / "decision_patterns.json"
-        self.profiles_file = self.base_dir / "tech_stack_profiles.json"
 
     # ══════════════════════════════════════════════════════════
     # SAVE — Lưu kiến thức
@@ -338,6 +336,39 @@ class KnowledgeStore:
 
         return round(score, 3)
 
+    @staticmethod
+    def _lookup(context: dict, dotted_key: str):
+        """Lấy giá trị lồng nhau, ví dụ "tech_stack.backend"; None nếu đứt đường dẫn."""
+        value = context
+        for part in dotted_key.split("."):
+            value = value.get(part, {}) if isinstance(value, dict) else None
+        return value
+
+    @staticmethod
+    def _condition_matches(actual, expected, *, strict_bool: bool = False) -> bool:
+        """
+        So khớp một điều kiện theo kiểu của `expected` (list, "< 3", hoặc chuỗi).
+
+        strict_bool: so sánh bool trực tiếp thay vì qua chuỗi (dùng cho patterns).
+        """
+        if actual is None:
+            return False
+        if strict_bool and isinstance(expected, bool):
+            return actual == expected
+        if isinstance(expected, list):
+            return actual in expected
+        if isinstance(expected, str) and expected.startswith(("<", ">")):
+            op, val = expected.split()
+            try:
+                if op == "<":
+                    return float(actual) < float(val)
+                if op == ">":
+                    return float(actual) > float(val)
+            except (ValueError, TypeError):
+                return False
+            return True
+        return str(actual) == str(expected)
+
     def _find_relevant_lessons(
         self, context: dict, limit: int = 5
     ) -> list:
@@ -352,45 +383,10 @@ class KnowledgeStore:
 
         for lesson in data["lessons"]:
             applicable = lesson.get("applicable_when", {})
-            is_match = True
-
-            for key, expected in applicable.items():
-                # Traverse nested keys (e.g., "tech_stack.backend")
-                actual = context
-                for part in key.split("."):
-                    actual = (
-                        actual.get(part, {})
-                        if isinstance(actual, dict)
-                        else None
-                    )
-
-                if actual is None:
-                    is_match = False
-                    break
-
-                # Kiểm tra match theo kiểu dữ liệu
-                if isinstance(expected, list):
-                    if actual not in expected:
-                        is_match = False
-                        break
-                elif isinstance(expected, str) and expected.startswith(
-                    ("<", ">")
-                ):
-                    # Numeric comparison (e.g., "< 3")
-                    op, val = expected.split()
-                    try:
-                        if op == "<" and not (float(actual) < float(val)):
-                            is_match = False
-                        elif op == ">" and not (float(actual) > float(val)):
-                            is_match = False
-                    except (ValueError, TypeError):
-                        is_match = False
-                else:
-                    if str(actual) != str(expected):
-                        is_match = False
-                        break
-
-            if is_match:
+            if all(
+                self._condition_matches(self._lookup(context, key), expected)
+                for key, expected in applicable.items()
+            ):
                 relevant.append(lesson)
 
         # Sắp xếp theo confidence
@@ -412,43 +408,12 @@ class KnowledgeStore:
 
         for pattern in data["patterns"]:
             condition = pattern.get("condition", {})
-            matches = True
-
-            for key, expected in condition.items():
-                actual = context
-                for part in key.split("."):
-                    actual = (
-                        actual.get(part, {})
-                        if isinstance(actual, dict)
-                        else None
-                    )
-
-                if actual is None:
-                    matches = False
-                    break
-
-                if isinstance(expected, bool):
-                    if actual != expected:
-                        matches = False
-                elif isinstance(expected, list):
-                    if actual not in expected:
-                        matches = False
-                elif isinstance(expected, str) and expected.startswith(
-                    ("<", ">")
-                ):
-                    op, val = expected.split()
-                    try:
-                        if op == "<" and not (float(actual) < float(val)):
-                            matches = False
-                        elif op == ">" and not (float(actual) > float(val)):
-                            matches = False
-                    except (ValueError, TypeError):
-                        matches = False
-                else:
-                    if str(actual) != str(expected):
-                        matches = False
-
-            if matches:
+            if all(
+                self._condition_matches(
+                    self._lookup(context, key), expected, strict_bool=True
+                )
+                for key, expected in condition.items()
+            ):
                 applicable.append(pattern)
 
         applicable.sort(

@@ -1,7 +1,6 @@
 """Local graph capability/loopback guards; no HTTP in these unit tests."""
 import tempfile
 import unittest
-from copy import deepcopy
 from unittest.mock import patch
 
 from src.coordinator.origin_local import LocalOriginTest, loopback_url

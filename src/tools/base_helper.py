@@ -8,8 +8,11 @@ ToolHelper chịu trách nhiệm:
 4. Parse và chuẩn hóa kết quả thành định dạng JSON chuẩn (ToolResult).
 """
 
+import json
 import logging
-from typing import Any, Dict, List, Optional
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -57,12 +60,26 @@ class BaseToolHelper:
         self.description = description
         self.parameters_schema = parameters_schema
 
-    def get_schema(self) -> Dict[str, Any]:
-        return {
-            "name": self.name,
-            "description": self.description,
-            "parameters_schema": self.parameters_schema,
-        }
+    @staticmethod
+    def _load_knowledge(file_name: str) -> dict:
+        """Nạp tri thức của công cụ từ knowledge/tools/; thiếu hoặc hỏng thì trả {}."""
+        kb_path = Path("knowledge/tools") / file_name
+        if kb_path.exists():
+            try:
+                with open(kb_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception as e:
+                logger.warning(f"Không thể đọc {file_name}: {e}")
+        return {}
+
+    def _input_error(self, message: str, start_time: float) -> ToolResult:
+        return ToolResult(
+            success=False,
+            tool_name=self.name,
+            result_data={},
+            error_message=message,
+            execution_time=time.time() - start_time,
+        )
 
     def run(self, **kwargs) -> ToolResult:
         """Thực thi công cụ với các tham số do Agent chỉ định."""

@@ -15,7 +15,6 @@ result are terminal and are never re-sent (at-most-once, not exactly-once).
 Not enabled here: Soft404 per origin, full graph routing, non-GET methods,
 proxy/ffuf engines, and the production multi-origin gate.
 """
-from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -567,9 +566,11 @@ def derive_unit_verdicts(entries):
         samples, post = [], []
         while index < len(entries) and len(samples) < 4 and entries[index]["role"] == "candidate" \
                 and entries[index]["parameter"] == name:
-            samples.append(entries[index]); index += 1
+            samples.append(entries[index])
+            index += 1
         while index < len(entries) and len(post) < 3 and entries[index]["role"] in {"baseline", "control"}:
-            post.append(entries[index]); index += 1
+            post.append(entries[index])
+            index += 1
         verdicts[name] = (
             len(samples) == 4 and len(post) == 3 and all(_usable(e) for e in samples + post)
             and all(e.get("value_reflected") is False for e in samples)

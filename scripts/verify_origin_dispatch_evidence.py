@@ -4,14 +4,12 @@ python -B scripts/verify_origin_dispatch_evidence.py CASE_ROOT
 --negative-checks also corrupts temporary copies; originals are never modified.
 """
 from collections import Counter
-from copy import deepcopy
 from datetime import datetime,timezone
 import json
 from pathlib import Path
 import shutil
 import sys
 import tempfile
-from urllib.parse import urlsplit
 
 from verify_origin_wordlist_evidence import read,verify_observation,scope_allowed
 
@@ -28,7 +26,8 @@ def outcome(records,global_reason=None):
     c=counts(records)
     reasons=[r['stop_reason'] for r in records if r['stop_reason']]
     assert 'pending' not in reasons, 'Final ledger contains unfinished records'
-    if not records:return 'skipped'
+    if not records:
+        return 'skipped'
     if c['attempted']==c['selected'] and c['responses']==c['attempted'] and not c['errors'] and not reasons and not global_reason:
         return 'completed'
     return 'partial' if c['responses'] else 'failed'
@@ -96,8 +95,10 @@ def verify_case(directory):
                 assert r['url']==source['url'] and r['evidence_refs']==source['evidence_refs']
                 assert r['execution_method']==r['observed_method']==source['method']
                 assert scope_allowed({'origin':origin,'url':r['url'],'method':r['execution_method']},data['config'])
-                if r['status_code'] is not None: assert r['classification']=='observed_response'
-                else: assert r['error'] is not None and r['classification'] is None
+                if r['status_code'] is not None:
+                    assert r['classification']=='observed_response'
+                else:
+                    assert r['error'] is not None and r['classification'] is None
             else:
                 assert r['status_code'] is None and r['execution_method'] is None
                 assert r['bytes_received']==0 and r['stop_reason']
@@ -135,7 +136,8 @@ def verify_case(directory):
             server=next(e for e in sent_events if (e['origin']+e['path'],e['method'])==key)
             assert server['received_at_monotonic']>=reservation['reserved_at_monotonic']
             assert r['status_code']==server['status']
-            if server['fault']=='timeout': assert r['timeout'] and r['status_code'] is None
+            if server['fault']=='timeout':
+                assert r['timeout'] and r['status_code'] is None
             received[key]-=1
         else:
             assert data['scenario'].get('unreachable_origin')==r['origin']
@@ -151,7 +153,8 @@ def verify_case(directory):
     if data['scenario'].get('deadline_shortened_for_test'):
         assert runtime['stop_reason']=='pipeline_deadline' and not attempts
     for candidate in [r for e in last['origin_contexts'].values() for r in e['context']['wordlist']['candidates']]:
-        if candidate.get('generated'): assert candidate['attempted'] is None
+        if candidate.get('generated'):
+            assert candidate['attempted'] is None
         assert candidate['verified'] is None
     for file in directory.rglob('*.json'):
         rendered=file.read_text(encoding='utf-8')
@@ -169,18 +172,23 @@ def negative_checks(source):
         if isinstance(value,dict):
             result={k:transform(v,old,new,mutation) for k,v in value.items()}
             if result.get('attempted') is True and 'candidate_id' in result:
-                if mutation=='method':result['execution_method']='POST'
-                if mutation=='status' and result.get('status_code')==200:result['status_code']=201
+                if mutation=='method':
+                    result['execution_method']='POST'
+                if mutation=='status' and result.get('status_code')==200:
+                    result['status_code']=201
             if mutation=='counts' and set(result)=={'selected','attempted','responses','errors','unattempted','timeouts'}:
                 result['attempted']+=1
             return result
-        if isinstance(value,list):return [transform(v,old,new,mutation) for v in value]
-        if isinstance(value,str):return value.replace(old,new)
+        if isinstance(value,list):
+            return [transform(v,old,new,mutation) for v in value]
+        if isinstance(value,str):
+            return value.replace(old,new)
         return value
     checked=[]
     for mutation in ('method','status','counts','unapproved_access'):
         with tempfile.TemporaryDirectory(prefix='b31_verifier_negative_') as temporary:
-            copied=Path(temporary)/'case';shutil.copytree(source,copied)
+            copied=Path(temporary)/'case'
+            shutil.copytree(source,copied)
             for file in copied.rglob('*.json'):
                 value=transform(read(file),str(source.resolve()),str(copied.resolve()),mutation)
                 file.write_text(json.dumps(value),encoding='utf-8')
@@ -198,7 +206,8 @@ def negative_checks(source):
 def main():
     root=Path(sys.argv[1])
     directories=sorted(p.parent for p in root.glob('b31_*/evidence.json'))
-    if not directories:raise SystemExit('No B3.1 HTTP evidence found')
+    if not directories:
+        raise SystemExit('No B3.1 HTTP evidence found')
     cases=[verify_case(directory) for directory in directories]
     report={'checked_at_utc':datetime.now(timezone.utc).isoformat(),'cases':cases,
         'agent3_attempts':sum(c['counts']['attempted'] for c in cases),
@@ -219,4 +228,5 @@ def main():
     print(json.dumps({k:v for k,v in report.items() if k!='cases'}))
 
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+    main()

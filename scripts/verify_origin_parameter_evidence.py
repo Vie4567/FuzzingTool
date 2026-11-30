@@ -191,11 +191,15 @@ def mutations(ev):
         return [c for s in sections(e) for x in s["endpoints"] for c in x["candidates"]
                 if (c["verification"] == "verified") == verified and c["selected"] and c["verification_performed"]]
     def fake_verified(e):
-        c = candidates(e, False)[0]; c.update(verification="verified", verification_reason="repeatable_response_effect_vs_negative_controls")
+        c = candidates(e, False)[0]
+        c.update(verification="verified", verification_reason="repeatable_response_effect_vs_negative_controls")
     def change_origin(e):
         sections(e)[1]["requests"][0]["origin"] = a
     def add_response(e):
-        s = sections(e)[1]; extra = deepcopy(s["requests"][-1]); extra["sequence"] += 1; s["requests"].append(extra)
+        s = sections(e)[1]
+        extra = deepcopy(s["requests"][-1])
+        extra["sequence"] += 1
+        s["requests"].append(extra)
     def lower_counter(e):
         sections(e)[0]["origin_budget_used"] -= 1
     def mix_controls(e):

@@ -340,15 +340,18 @@ def _rebind(final):
 
 def m_origin_merged(case):
     origins = case["final"]["multi_origin_report"]["content"]["approved_origins"]
-    origins[0]["soft404"]["endpoints"].append(origins[1]["soft404"]["endpoints"].pop(0)); _rebind(case["final"])
+    origins[0]["soft404"]["endpoints"].append(origins[1]["soft404"]["endpoints"].pop(0))
+    _rebind(case["final"])
 
 
 def m_count_inflated(case):
-    case["final"]["multi_origin_report"]["content"]["totals"]["soft404_strong"] += 1; _rebind(case["final"])
+    case["final"]["multi_origin_report"]["content"]["totals"]["soft404_strong"] += 1
+    _rebind(case["final"])
 
 
 def m_decision_duplicated(case):
-    chain = case["final"]["decision_chain"]; chain.append(deepcopy(chain[0]))
+    chain = case["final"]["decision_chain"]
+    chain.append(deepcopy(chain[0]))
 
 
 def m_unbacked_observation(case):
@@ -364,7 +367,9 @@ def m_evidence_level_upgraded(case):
     for origin in case["final"]["multi_origin_report"]["content"]["approved_origins"]:
         for row in (origin["soft404"] or {}).get("endpoints", []):
             if row["evidence_level"] == "metrics_journaled":
-                row["evidence_level"] = "rederived"; _rebind(case["final"]); return
+                row["evidence_level"] = "rederived"
+                _rebind(case["final"])
+                return
     raise Failure("no metrics_journaled row to mutate")
 
 
@@ -378,7 +383,9 @@ def m_parameter_promotes(case):
     for origin in case["final"]["multi_origin_report"]["content"]["approved_origins"]:
         for row in (origin["soft404"] or {}).get("endpoints", []):
             if (row.get("parameter_context") or {}).get("verified_parameters"):
-                row["verification_status"] = "verified"; _rebind(case["final"]); return
+                row["verification_status"] = "verified"
+                _rebind(case["final"])
+                return
     raise Failure("no endpoint with a verified parameter")
 
 
@@ -394,7 +401,8 @@ def negative_checks(cases):
     out = []
     for name, case, mutate in plan:
         if case is None:
-            out.append([name, False, ["source case missing"]]); continue
+            out.append([name, False, ["source case missing"]])
+            continue
         copy = deepcopy(case)
         try:
             mutate(copy)

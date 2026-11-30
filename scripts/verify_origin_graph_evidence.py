@@ -9,7 +9,6 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
-from urllib.parse import urlsplit
 
 from verify_origin_wordlist_evidence import read, verify_observation, scope_allowed
 
@@ -55,8 +54,10 @@ def verify_case(directory):
     assert local['llm_mode']=='disabled_deterministic_routing'
     assert all(d['source']=='deterministic_local_test_policy' and not d['llm_called'] for d in primary['decision_chain'])
     expected=['validate_input','init_state','tech_recon','llm_decide_recon']
-    if len(calls)>1:expected+=['gen_words','llm_decide_wordlist']
-    if len(calls)>2:expected+=['fuzzing','llm_decide_fuzzing']
+    if len(calls)>1:
+        expected+=['gen_words','llm_decide_wordlist']
+    if len(calls)>2:
+        expected+=['fuzzing','llm_decide_fuzzing']
     expected+=['report','reflection']
     trace=local['langgraph_trace']
     assert [e['node'] for e in trace if e['event']=='start']==expected
@@ -86,7 +87,8 @@ def verify_case(directory):
         assert checkpoint.get('pipeline_status')!='completed'
     nodes={'tech_recon':'run_tech_recon','wordlist_gen':'run_wordlist_gen','fuzzing':'run_fuzzing'}
     for call in calls:
-        agent=call['agent'];node=nodes[agent]
+        agent=call['agent']
+        node=nodes[agent]
         graph_node={'tech_recon':'tech_recon','wordlist_gen':'gen_words','fuzzing':'fuzzing'}[agent]
         assert next(e for e in trace if e['node']==graph_node and e['event']=='start')['http_dispatches']==call['before_runtime']['http_dispatches']
         assert next(e for e in trace if e['node']==graph_node and e['event']=='end')['http_dispatches']==call['after_runtime']['http_dispatches']
@@ -95,7 +97,8 @@ def verify_case(directory):
         assert len(before)==len(after)==1, 'Missing/duplicate node checkpoint'
         end=after[0]
         assert end['runtime']['http_dispatches']==call['after_runtime']['http_dispatches']
-        if agent=='tech_recon':assert end['recon_execution']==call['output']['execution']
+        if agent=='tech_recon':
+            assert end['recon_execution']==call['output']['execution']
         if agent=='wordlist_gen':
             assert read(call['output']['artifacts']['result'])==call['output']
             assert end['wordlist_metadata']['multi_origin']==call['output']['wordlist_metadata']['multi_origin']
@@ -107,14 +110,16 @@ def verify_case(directory):
     ledger=[]
     per_origin={}
     if len(calls)==3:
-        word=calls[1]['output'];fuzz=calls[2]
+        word=calls[1]['output']
+        fuzz=calls[2]
         assert read(word['artifacts']['result'])==word
         assert read(fuzz['output']['artifacts']['result'])==fuzz['output']
         assert read(fuzz['output']['artifacts']['checkpoint'])==fuzz['output']
         observations={r['endpoint_id']:r for e in calls[1]['input_state']['origin_contexts'].values() for r in e['endpoints']}
         selected={r['endpoint_id']:r for e in word['origin_contexts'].values() for r in e['context']['wordlist']['candidates'] if r['selected']}
         for origin,entry in primary['origin_contexts'].items():
-            dispatch=entry['context']['http_dispatch'];rows=dispatch['records']
+            dispatch=entry['context']['http_dispatch']
+            rows=dispatch['records']
             assert dispatch['counts']==counts(rows)
             assert len(rows)==len({r['candidate_id'] for r in rows})
             assert {r['candidate_id'] for r in rows}==set(fuzz['input_state']['origin_contexts'][origin]['context']['wordlist']['selected_ids'])
@@ -123,7 +128,8 @@ def verify_case(directory):
                 assert row['verified'] is None and row['planned_test_method'] is None
                 assert row['verification_status']=='not_verified'
                 if row['attempted']:
-                    source=observations[row['candidate_id']];candidate=selected[row['candidate_id']]
+                    source=observations[row['candidate_id']]
+                    candidate=selected[row['candidate_id']]
                     assert row['url']==candidate['url']==source['url']
                     assert row['origin']==candidate['origin']==source['origin']
                     assert row['observed_method']==row['execution_method']==candidate['method']==source['method']
@@ -131,7 +137,8 @@ def verify_case(directory):
                     assert candidate['provenance']==source['provenance']
                     assert scope_allowed({'origin':origin,'url':row['url'],'method':row['execution_method']},data['config']['multi_origin'])
                     assert scope_allowed({'origin':origin,'url':row['url'],'method':row['execution_method']},primary)
-                else:assert row['status_code'] is None and row['execution_method'] is None
+                else:
+                    assert row['status_code'] is None and row['execution_method'] is None
             per_origin[origin]={'counts':counts(rows),'status':dispatch['status'],
                 'agent_statuses':entry['agent_statuses'],'budget_used':dispatch['origin_budget_used'],
                 'budget_limit':dispatch['origin_budget_limit']}
@@ -168,7 +175,8 @@ def verify_case(directory):
         assert denied['stop_reason']=='multi_origin_execution_not_enabled_b1'
     stop_indices=[i for i,e in enumerate(sorted(events,key=lambda e:e['received_at_monotonic']))
         if e['status'] in (401,403,407,429) or e.get('fault')=='retry_after']
-    if stop_indices:assert min(stop_indices)==len(events)-1, 'Request after global stop'
+    if stop_indices:
+        assert min(stop_indices)==len(events)-1, 'Request after global stop'
     assert local['status']==('completed' if len(calls)==3 and all(primary['agent_statuses'][k]=='success' for k in nodes) else 'partial' if any(e['status'] is not None for e in events) else 'failed')
     for file in directory.rglob('*.json'):
         text=file.read_text(encoding='utf-8')
@@ -191,29 +199,39 @@ def negative_checks(source):
             if kind=='origin' and 'candidate_id' in result and result.get('attempted'):
                 result['origin']='http://127.0.0.1:1'
             return result
-        if isinstance(value,list):return [mutate(v,old,new,kind) for v in value]
-        if isinstance(value,str):return value.replace(old,new)
+        if isinstance(value,list):
+            return [mutate(v,old,new,kind) for v in value]
+        if isinstance(value,str):
+            return value.replace(old,new)
         return value
     reports=[]
     for kind in ('agent_status','origin','missing_request','duplicate_request'):
         with tempfile.TemporaryDirectory(prefix='b32a_negative_') as temporary:
-            copy=Path(temporary)/'case';shutil.copytree(source,copy)
+            copy=Path(temporary)/'case'
+            shutil.copytree(source,copy)
             for file in copy.rglob('*.json'):
                 file.write_text(json.dumps(mutate(read(file),str(source.resolve()),str(copy.resolve()),kind)),encoding='utf-8')
             if kind in ('missing_request','duplicate_request'):
-                path=copy/'frontend_access.json';rows=read(path)
+                path=copy/'frontend_access.json'
+                rows=read(path)
                 index=next(i for i,r in enumerate(rows) if r['phase']=='dispatch')
-                if kind=='missing_request':rows.pop(index)
-                else:rows.append(rows[index])
+                if kind=='missing_request':
+                    rows.pop(index)
+                else:
+                    rows.append(rows[index])
                 path.write_text(json.dumps(rows),encoding='utf-8')
-            try:verify_case(copy)
-            except AssertionError:reports.append({'mutation':kind,'result':'rejected_as_expected'})
-            else:raise AssertionError('Corrupt evidence accepted: '+kind)
+            try:
+                verify_case(copy)
+            except AssertionError:
+                reports.append({'mutation':kind,'result':'rejected_as_expected'})
+            else:
+                raise AssertionError('Corrupt evidence accepted: '+kind)
     return reports
 
 
 def main():
-    root=Path(sys.argv[1]);directories=sorted(p.parent for p in root.glob('b32a_*/evidence.json'))
+    root=Path(sys.argv[1])
+    directories=sorted(p.parent for p in root.glob('b32a_*/evidence.json'))
     assert directories, 'No graph evidence'
     cases=[verify_case(p) for p in directories]
     expected_count=int(sys.argv[sys.argv.index('--expected-cases')+1]) if '--expected-cases' in sys.argv else None
@@ -231,4 +249,5 @@ def main():
     print(json.dumps({k:v for k,v in report.items() if k!='cases'}))
 
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+    main()

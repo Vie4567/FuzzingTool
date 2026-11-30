@@ -9,7 +9,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-def read(path): return json.loads(Path(path).read_text(encoding='utf-8'))
+def read(path):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
 def journal(path):
@@ -30,10 +31,12 @@ def check_chain(rows, head):
 
 
 def verify_case(directory, *, mutation=None):
-    directory=Path(directory); case=read(directory/'evidence.json')
+    directory=Path(directory)
+    case=read(directory/'evidence.json')
     before=journal(directory/'before/journal.jsonl')
     check_chain(before,read(directory/'before/head.json'))
-    authority=before[0]['payload']['authority']; session=before[0]['payload']['session_id']
+    authority=before[0]['payload']['authority']
+    session=before[0]['payload']['session_id']
     rows=None
     try:
         rows=journal(directory/'recovery/journal.jsonl')
@@ -45,9 +48,11 @@ def verify_case(directory, *, mutation=None):
         rows=before
     logs={role:[json.loads(line) for line in (directory/(role+'_access.jsonl')).read_text().splitlines()]
           for role in ('frontend','gateway','unapproved')}
-    if mutation=='duplicate': logs['frontend'].append(deepcopy(logs['frontend'][0]))
+    if mutation=='duplicate':
+        logs['frontend'].append(deepcopy(logs['frontend'][0]))
     result=deepcopy(case['result'])
-    if mutation=='counter': result['runtime']['http_dispatches']-=1
+    if mutation=='counter':
+        result['runtime']['http_dispatches']-=1
     if mutation=='response':
         for entry in result['origin_contexts'].values():
             measured=((entry.get('context') or {}).get('http_dispatch') or {}).get('records',[])
@@ -91,7 +96,8 @@ def verify_case(directory, *, mutation=None):
     assert all(t<before[0]['payload']['deadline_monotonic'] for t in times), 'deadline reset'
     indexed={}
     for row in reservations:
-        parts=urlsplit(row['url']);path=parts.path+('?' + parts.query if parts.query else '')
+        parts=urlsplit(row['url'])
+        path=parts.path+('?' + parts.query if parts.query else '')
         key=(row['origin'],path,row['method'])
         assert key not in indexed, 'duplicate reservation for same work'
         indexed[key]=row
@@ -109,8 +115,10 @@ def verify_case(directory, *, mutation=None):
             assert seq in headers and m['status_code']==headers[seq]['status_code']
     # Frozen pre-crash checkpoints survive intentionally corrupted original fixtures.
     for event in before:
-        if event['event']!='checkpoint': continue
-        ref=event['payload'];raw=(directory/'before_checkpoints'/(ref['sha256']+'.json')).read_bytes()
+        if event['event']!='checkpoint':
+            continue
+        ref=event['payload']
+        raw=(directory/'before_checkpoints'/(ref['sha256']+'.json')).read_bytes()
         assert sha256(raw).hexdigest()==ref['sha256'], 'before-crash checkpoint lost'
     if case['expect_denied']:
         assert logs==read(directory/'access_before.json'), 'denied resume sent HTTP'
@@ -139,12 +147,15 @@ def verify_case(directory, *, mutation=None):
         assert read(result['artifacts']['result'])==result, 'result.json differs from returned result'
         all_records=[]
         for origin, entry in result['origin_contexts'].items():
-            context=entry.get('context') or {}; wordlist=context.get('wordlist') or {}
+            context=entry.get('context') or {}
+            wordlist=context.get('wordlist') or {}
             candidates={c['endpoint_id']:c for c in wordlist.get('candidates',[])}
             endpoints={c['endpoint_id']:c for c in entry.get('endpoints',[])}
             for record in (context.get('http_dispatch') or {}).get('records',[]):
                 all_records.append(record)
-                identifier=record['candidate_id']; c=candidates[identifier];source=endpoints[identifier]
+                identifier=record['candidate_id']
+                c=candidates[identifier]
+                source=endpoints[identifier]
                 assert identifier in wordlist['selected_ids'] and source['url']==c['url']==record['url']
                 assert source['origin']==c['origin']==record['origin']==origin
                 assert source['method']==c['method']==record['observed_method']
@@ -153,7 +164,8 @@ def verify_case(directory, *, mutation=None):
                     assert record['status_code'] is None and record['execution_method'] is None
                     assert not any(r.get('candidate_id')==identifier and r['origin']==origin for r in reservations)
                     continue
-                seq=record['runtime_sequence']; r=reservations[seq-1]
+                seq=record['runtime_sequence']
+                r=reservations[seq-1]
                 assert r['candidate_id']==identifier and r['origin']==origin
                 if record['status_code'] is not None:
                     assert seq in headers and headers[seq]['status_code']==record['status_code'], 'response not measured'
@@ -171,10 +183,12 @@ def verify_case(directory, *, mutation=None):
         assert counts['responses']==sum(r['status_code'] is not None for r in all_records)
         unknown=[r['runtime_sequence'] for r in all_records if r.get('recovery_state')=='outcome_unknown']
         assert sorted(unknown)==sorted(result['recovery']['outcome_unknown_sequences'])
-        if unknown: assert result['agent_statuses']['fuzzing']!='success'
+        if unknown:
+            assert result['agent_statuses']['fuzzing']!='success'
         for e in rows:
             if e['event']=='checkpoint':
-                ref=e['payload'];raw=Path(ref['path']).read_bytes()
+                ref=e['payload']
+                raw=Path(ref['path']).read_bytes()
                 assert sha256(raw).hexdigest()==ref['sha256'], 'checkpoint modified'
                 saved=json.loads(raw)
                 assert saved['runtime']['http_dispatches']==ref['reservations']
@@ -185,7 +199,8 @@ def verify_case(directory, *, mutation=None):
                 saved=read(directory/'before_checkpoints'/(e['payload']['sha256']+'.json'))
                 prior=[r for c in saved['origin_contexts'].values() for r in ((c.get('context') or {}).get('http_dispatch') or {}).get('records',[]) if r.get('status_code') is not None]
         lookup={(r['origin'],r['candidate_id']):r for r in all_records}
-        for r in prior: assert lookup[(r['origin'],r['candidate_id'])]==r, 'completed result was changed'
+        for r in prior:
+            assert lookup[(r['origin'],r['candidate_id'])]==r, 'completed result was changed'
     # Fake credential values are supplied only inside the worker. None may be persisted.
     for file in directory.rglob('*'):
         if file.is_file() and file.suffix in ('.json','.jsonl','.log'):
@@ -199,9 +214,13 @@ def verify_case(directory, *, mutation=None):
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('directory');parser.add_argument('--expected-cases',type=int,required=True)
-    parser.add_argument('--negative-checks',action='store_true');args=parser.parse_args()
-    root=Path(args.directory);directories=sorted(p.parent for p in root.glob('b32b_*/evidence.json'))
+    parser=argparse.ArgumentParser()
+    parser.add_argument('directory')
+    parser.add_argument('--expected-cases',type=int,required=True)
+    parser.add_argument('--negative-checks',action='store_true')
+    args=parser.parse_args()
+    root=Path(args.directory)
+    directories=sorted(p.parent for p in root.glob('b32b_*/evidence.json'))
     assert len(directories)==args.expected_cases, 'incomplete case set'
     results=[verify_case(d) for d in directories]
     assert len({r['test'] for r in results})==len(results), 'duplicate test evidence'
@@ -209,13 +228,17 @@ def main():
     if args.negative_checks:
         case=next(d for d,r in zip(directories,results) if r['resume']=='continued')
         for mutation in ('ledger','duplicate','counter','response'):
-            try: verify_case(case,mutation=mutation)
-            except AssertionError: negative[mutation]='REJECTED'
-            else: raise AssertionError('mutation accepted: '+mutation)
+            try:
+                verify_case(case,mutation=mutation)
+            except AssertionError:
+                negative[mutation]='REJECTED'
+            else:
+                raise AssertionError('mutation accepted: '+mutation)
     output={'utc':datetime.now(timezone.utc).isoformat(),'cases':results,'negative_checks':negative,
             'verification':'integration_verified','live_verification':'not_verified'}
     (root/'independent_verification.json').write_text(json.dumps(output,indent=2),encoding='utf-8')
     print(f'{len(results)}/{args.expected_cases} cases PASS; {len(negative)}/4 mutations rejected')
 
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+    main()

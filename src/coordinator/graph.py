@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from .llm_client import DeadlineChatOpenAI as ChatOpenAI
 from langgraph.graph import StateGraph, END
 
-from .state import SharedState, lifecycle_summary
+from .state import lifecycle_summary
 from .guards import CircuitBreaker, LLMCallLimiter, TarpitDetector
 from .decision_engine import DecisionEngine
 from .knowledge_store import KnowledgeStore

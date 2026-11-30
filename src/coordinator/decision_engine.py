@@ -15,12 +15,11 @@ import re
 import logging
 from datetime import datetime, timezone
 from itertools import islice
-from typing import Optional
 
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
 
-from .state import SharedState, lifecycle_summary, error_count
+from .state import lifecycle_summary, error_count
 from .knowledge_store import KnowledgeStore
 from .llm_logging import invoke_logged, sanitize_for_log
 from .telemetry import sync_state

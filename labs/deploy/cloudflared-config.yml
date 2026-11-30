@@ -1,0 +1,13 @@
+# Cấu hình Cloudflare Tunnel cho lab (Cách A trong README).
+# Thay <TUNNEL_ID> bằng ID mà `cloudflared tunnel create sentinel-lab` in ra,
+# và hostname bằng domain/subdomain BẠN sở hữu.
+
+tunnel: <TUNNEL_ID>
+credentials-file: /root/.cloudflared/<TUNNEL_ID>.json
+
+ingress:
+  # Mọi request tới hostname này được đẩy về app đang chạy cục bộ ở cổng 8899.
+  - hostname: lab.yourdomain.com
+    service: http://127.0.0.1:8899
+  # Bắt buộc có catch-all ở cuối:
+  - service: http_status:404

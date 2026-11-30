@@ -19,7 +19,6 @@ from src.engine.request_engine import HostUnavailable
 
 STOPS = (PipelineStopped, HostUnavailable, DispatchNotAuthorized)
 SAFE = ("GET", "HEAD", "OPTIONS")
-_SOURCE_MAP = re.compile(r"//[#@]\s*sourceMappingURL=(\S+)")
 _PATHLIKE = re.compile(r"""["'`](/(?!/)[A-Za-z0-9_\-./]{1,150})["'`]""")
 _INTROSPECTION = "{__schema{types{name fields{name args{name}}}}}"
 GRAPHQL_PATHS = ("/graphql", "/api/graphql")

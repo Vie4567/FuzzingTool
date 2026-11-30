@@ -5,7 +5,6 @@ import io
 import json
 import os
 from pathlib import Path
-import socket
 import tempfile
 import threading
 import time

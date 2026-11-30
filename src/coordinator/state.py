@@ -5,7 +5,7 @@ Nguồn dữ liệu duy nhất (Single Source of Truth) cho toàn bộ hệ th�
 Mỗi Agent đọc/ghi vào SharedState thông qua Coordinator.
 """
 
-from typing import TypedDict, Optional, Any
+from typing import TypedDict, Optional
 
 
 def error_count(state: dict) -> int:

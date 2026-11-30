@@ -2,7 +2,6 @@
 Action Executor guardrails G0-G5, tool schema, KG store. No sockets (blocked)."""
 import json
 from pathlib import Path
-import socket
 import tempfile
 from types import SimpleNamespace
 import unittest

@@ -17,7 +17,6 @@ import re
 import logging
 from itertools import islice
 from pathlib import Path
-from typing import Optional, Dict, Any, List
 
 try:
     import dotenv
@@ -38,9 +37,6 @@ from src.coordinator.logger import (
     log_agent_success,
     log_agent_error,
     agent_logger,
-    COLOR_CYAN,
-    COLOR_MAGENTA,
-    COLOR_RESET,
 )
 from src.coordinator.llm_logging import invoke_logged, response_log_path, sanitize_for_log
 from src.agents.base_agent import BaseAutonomousAgent
@@ -342,7 +338,7 @@ OUTPUT FORMAT (KHONG CO MARKDOWN HAY GIAI THICH):
             "WordlistGenAgent",
             f"Assembler sinh duoc {total} endpoints "
             + (
-                f"(LLM bo sung: "
+                "(LLM bo sung: "
                 + ", ".join(f"{k}+{v}" for k, v in enriched_info.items())
                 + ")"
                 if enriched_info else "(khong co LLM enrichment)"
@@ -386,7 +382,7 @@ OUTPUT FORMAT (KHONG CO MARKDOWN HAY GIAI THICH):
             "WordlistGenAgent",
             f"SensitiveFilesAssembler sinh duoc {total} paths "
             + (
-                f"(LLM bo sung: "
+                "(LLM bo sung: "
                 + ", ".join(f"{k}+{v}" for k, v in enriched_info.items())
                 + ")"
                 if sum(enriched_info.values()) > 0 else "(khong co LLM enrichment)"
@@ -431,7 +427,7 @@ OUTPUT FORMAT (KHONG CO MARKDOWN HAY GIAI THICH):
             "WordlistGenAgent",
             f"ParameterAssembler sinh duoc {total} parameters "
             + (
-                f"(LLM bo sung: "
+                "(LLM bo sung: "
                 + ", ".join(f"{k}+{v}" for k, v in enriched_info.items())
                 + ")"
                 if sum(enriched_info.values()) > 0 else "(khong co LLM enrichment)"

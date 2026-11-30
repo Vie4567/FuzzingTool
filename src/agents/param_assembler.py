@@ -18,7 +18,6 @@ Luồng hoạt động:
 import json
 import logging
 import re
-from pathlib import Path
 from typing import List, Dict, Any, Optional, Set
 
 from src.coordinator.llm_logging import invoke_logged, sanitize_for_log
@@ -85,11 +84,10 @@ class ParameterAssembler:
         style_lower = (style or "").lower()
         if "camel" in style_lower:
             return words[0].lower() + "".join(w.capitalize() for w in words[1:])
-        elif "kebab" in style_lower:
+        if "kebab" in style_lower:
             return "-".join(w.lower() for w in words)
-        else:
-            # Mặc định snake_case
-            return "_".join(w.lower() for w in words)
+        # Mặc định snake_case
+        return "_".join(w.lower() for w in words)
 
     # ──────────────────────────────────────────────────────────────────────
     # COMPONENT 1: ID & LOOKUP PARAMS

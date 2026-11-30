@@ -1,5 +1,4 @@
 """Durability and private recovery guard unit tests, no network or LLM."""
-import json
 from pathlib import Path
 import tempfile
 import time

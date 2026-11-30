@@ -31,10 +31,13 @@ def digest(value):
 
 class _Text(HTMLParser):
     def __init__(self):
-        super().__init__(convert_charrefs=True); self.text, self.tags = [], []
-    def handle_starttag(self, tag, attrs): self.tags.append(tag)
+        super().__init__(convert_charrefs=True)
+        self.text, self.tags = [], []
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
     def handle_data(self, data):
-        if data.strip(): self.text.append(data.strip())
+        if data.strip():
+            self.text.append(data.strip())
 
 
 def features(row):
@@ -209,7 +212,8 @@ def check_recovery(case):
     journal = case["before_journal"] if denied else case["journal"]
     prev = None
     for n, row in enumerate(journal, 1):
-        check = dict(row); claimed = check.pop("hash")
+        check = dict(row)
+        claimed = check.pop("hash")
         need(row["seq"] == n and row["previous"] == prev and digest(check) == claimed, f"journal chain broken at {n}")
         prev = claimed
     if not denied:
@@ -307,7 +311,10 @@ def rehash(c):
     for key in ("journal", "before_journal"):
         rows, prev = c.get(key), None
         for n, row in enumerate(rows or [], 1):
-            row["seq"], row["previous"] = n, prev; row.pop("hash", None); row["hash"] = digest(row); prev = row["hash"]
+            row["seq"], row["previous"] = n, prev
+            row.pop("hash", None)
+            row["hash"] = digest(row)
+            prev = row["hash"]
         if key == "journal":
             c["head"] = {"seq": len(rows), "hash": prev}
 
@@ -336,8 +343,10 @@ def mutations(inproc, recovery):
         e["soft404_classification"] = "genuine_distinct"
 
     def extra_control(c):
-        s = sec(c, 0); extra = deepcopy(next(r for r in s["requests"] if r["role"] == "control"))
-        extra["runtime_sequence"] += 100000; s["requests"].append(extra)
+        s = sec(c, 0)
+        extra = deepcopy(next(r for r in s["requests"] if r["role"] == "control"))
+        extra["runtime_sequence"] += 100000
+        s["requests"].append(extra)
 
     def lowered_counter(c):
         sec(c, 0)["origin_budget_used"] -= 1
@@ -382,7 +391,8 @@ def main():
     ok = bool(dirs) and (expected is None or len(dirs) == expected)
     loaded = []
     for d in dirs:
-        case = load(d); loaded.append(case)
+        case = load(d)
+        loaded.append(case)
         errors = check(case)
         report["cases"].append({"case_id": case["ev"]["case_id"], "test": case["ev"]["test"], "passed": not errors, "errors": errors})
         ok &= not errors
@@ -390,9 +400,11 @@ def main():
         inproc = next((c for c in loaded if c["ev"]["test"] == "test_real_chain_classifies_each_origin_with_its_own_controls"), None)
         recovery = next((c for c in loaded if c["ev"]["test"] == "test_crash_after_group_checkpoint_preserves_classification"), None)
         if inproc is None or recovery is None:
-            ok = False; report["negative_checks"].append({"error": "base cases missing"})
+            ok = False
+            report["negative_checks"].append({"error": "base cases missing"})
         for name, base, mutate in mutations(inproc, recovery):
-            copy = deepcopy(base); mutate(copy)
+            copy = deepcopy(base)
+            mutate(copy)
             errors = check(copy)
             report["negative_checks"].append({"mutation": name, "detected": bool(errors), "first_error": errors[:1]})
             ok &= bool(errors)

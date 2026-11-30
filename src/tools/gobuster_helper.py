@@ -2,13 +2,11 @@
 Gobuster Tool Helper Module — Helper chuyên trách chạy Dò quét Directory/DNS/VHost bằng Gobuster CLI / Native fallback.
 """
 
-import json
 import logging
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
 
 from src.tools.base_helper import BaseToolHelper, ToolResult
 
@@ -19,7 +17,7 @@ class GobusterToolHelper(BaseToolHelper):
     """Tool Helper chuyên trách đóng gói và thực thi Gobuster CLI."""
 
     def __init__(self):
-        self.knowledge = self._load_knowledge()
+        self.knowledge = self._load_knowledge("gobuster_knowledge.json")
         super().__init__(
             name="gobuster_tool",
             description="Dò quét đường dẫn thư mục (mode dir), tên miền phụ (mode dns) và Virtual Host (mode vhost) bằng Gobuster CLI.",
@@ -33,16 +31,6 @@ class GobusterToolHelper(BaseToolHelper):
             },
         )
 
-    def _load_knowledge(self) -> dict:
-        kb_path = Path("knowledge/tools/gobuster_knowledge.json")
-        if kb_path.exists():
-            try:
-                with open(kb_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.warning(f"Không thể đọc gobuster_knowledge.json: {e}")
-        return {}
-
     def run(self, **kwargs) -> ToolResult:
         start_time = time.time()
         target_url = kwargs.get("target_url", "")
@@ -50,13 +38,7 @@ class GobusterToolHelper(BaseToolHelper):
         mode = kwargs.get("mode", "dir")
 
         if not target_url or not wordlist:
-            return ToolResult(
-                success=False,
-                tool_name=self.name,
-                result_data={},
-                error_message="Thiếu target_url hoặc wordlist rỗng.",
-                execution_time=time.time() - start_time,
-            )
+            return self._input_error("Thiếu target_url hoặc wordlist rỗng.", start_time)
 
         output_dir = Path("output_samples")
         output_dir.mkdir(exist_ok=True)

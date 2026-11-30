@@ -20,7 +20,7 @@ import logging
 import re
 from pathlib import Path
 from urllib.parse import urlparse
-from typing import List, Dict, Any, Optional, Set
+from typing import List, Dict, Any, Optional
 
 from src.coordinator.llm_logging import invoke_logged, sanitize_for_log
 
@@ -40,10 +40,6 @@ class SensitiveFilesAssembler:
 
     ARCHIVE_EXTENSIONS = [
         ".zip", ".tar.gz", ".sql", ".sql.gz", ".tar", ".bak", ".old", ".dump", ".7z", ".rar"
-    ]
-
-    CONFIG_EXTENSIONS = [
-        ".env", ".json", ".yml", ".yaml", ".xml", ".ini", ".conf", ".config", ".properties", ".php", ".py"
     ]
 
     def __init__(self):

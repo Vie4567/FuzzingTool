@@ -7,7 +7,6 @@ an empty case and a false refusal of an eligible session.
 """
 from copy import deepcopy
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys

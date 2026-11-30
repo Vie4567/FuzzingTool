@@ -17,12 +17,10 @@ class PipelineStopped(TimeoutError):
 
 class HttpDispatchDeadline(TimeoutError):
     """A phase cannot start another request within its own time budget."""
-    pass
 
 
 class OriginBudgetExhausted(RuntimeError):
     """A local quota denial before dispatch; it does not reset/stop global budget."""
-    pass
 
 
 class RuntimeBudget:

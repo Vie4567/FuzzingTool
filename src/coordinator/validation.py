@@ -208,15 +208,7 @@ def _mapping(options, field, allowed):
                 _fail(label, "must be encodable as an HTTP header")
 
 
-def validate_pipeline_input(target_url, config=None):
-    target = validate_url(target_url)
-    if "FUZZ" in target:
-        _fail("target_url", "Coordinator expects a concrete target URL, not a FUZZ template")
-    if config is None:
-        config = {}
-    if not isinstance(config, dict) or any(not isinstance(k, str) for k in config) or set(config) - _TOP:
-        _fail("config", "must be an object containing supported Coordinator options")
-    c = deepcopy(config)
+def _normalize_multi_origin(c, target):
     if "multi_origin" in c:
         from .origins import normalize_origin_config, canonical_origin
         try:
@@ -225,6 +217,9 @@ def validate_pipeline_input(target_url, config=None):
                 raise ValueError()
         except (ValueError, TypeError):
             _fail("multi_origin", "requires a public explicit origin policy including the primary target")
+
+
+def _apply_limits(c):
     defaults = {"pipeline_timeout_seconds": 600, "llm_timeout_seconds": 30, "max_retries": 2,
                 "max_iterations": 20, "max_llm_calls": 50, "http_rate_limit": 2,
                 "http_max_requests": 500, "http_timeout_seconds": 10,
@@ -244,6 +239,9 @@ def validate_pipeline_input(target_url, config=None):
             number(c[key], key, *ints[key], integer=True)
     if not isinstance(c["run_all_modules"], bool):
         _fail("run_all_modules", "must be boolean")
+
+
+def _validate_strings_and_directories(c):
     for key in ("llm_model", "api_key", "base_url", "knowledge_store_dir", "artifact_root", "output_dir"):
         if key in c and (not isinstance(c[key], str) or not c[key].strip() or any(ord(x) < 32 for x in c[key])):
             _fail(key, "must be a nonempty string without controls")
@@ -260,6 +258,9 @@ def validate_pipeline_input(target_url, config=None):
                 c[key] = str(path)
             except (OSError, ValueError, RuntimeError):
                 _fail(key, "must name a directory or a creatable directory path")
+
+
+def _validate_option_sections(c):
     legacy = {k: c[k] for k in set(RECON_OPTION_KEYS) | {"token", "custom_headers"} if k in c}
     _mapping(legacy, "config", set(RECON_OPTION_KEYS) | {"token", "custom_headers"})
     c.update(legacy)
@@ -268,6 +269,9 @@ def validate_pipeline_input(target_url, config=None):
                          ("soft404_options", _VERIFY | {"baseline_samples", "similarity_threshold", "distinct_threshold"})):
         if key in c:
             _mapping(c[key], key, allowed)
+
+
+def _validate_scope_and_auth(c, target):
     from src.tools.recon_http import recon_options_from_config
     auth = recon_options_from_config(c)
     # Validate TLS, origin sets and header shape without network/auto-login.
@@ -291,7 +295,9 @@ def validate_pipeline_input(target_url, config=None):
         allowed = auth.get("auth_origins", [urlunsplit((*urlsplit(target)[:2], "", "", ""))])
         if urlunsplit((*urlsplit(login)[:2], "", "", "")) not in allowed:
             _fail("account.login_url", "must be within auth_origins")
-    fuzz = c.get("fuzzing_options", {})
+
+
+def _canonicalize_fuzz_aliases(fuzz):
     for alias, canonical in (("rate", "rate_limit"), ("workers", "threads"),
                              ("timeout", "timeout_seconds"), ("method", "http_method"),
                              ("body", "post_data"), ("max_duration_seconds", "max_scan_seconds"),
@@ -300,6 +306,9 @@ def validate_pipeline_input(target_url, config=None):
             if canonical in fuzz and fuzz[canonical] != fuzz[alias]:
                 _fail("fuzzing_options", f"conflicting {alias}/{canonical} options")
             fuzz.setdefault(canonical, fuzz.pop(alias))
+
+
+def _resolve_fuzz_engine(fuzz):
     if fuzz.get("engine", "auto") not in {"auto", "python_http", "proxy_http", "ffuf_cli", "loopback_lab"}:
         _fail("fuzzing_options.engine", "unsupported engine")
     engine = fuzz.get("engine", "auto")
@@ -313,6 +322,10 @@ def validate_pipeline_input(target_url, config=None):
             _fail("fuzzing_options.engine", "ffuf_cli requires an installed ffuf executable")
         if engine == "auto":
             engine = "ffuf_cli" if binary else "python_http"
+    return engine
+
+
+def _validate_engine_features(fuzz, engine):
     if fuzz.get("follow_redirects") or fuzz.get("follow_redirect"):
         _fail("fuzzing_options", "Coordinator records redirects without following them")
     if engine in {"python_http", "proxy_http", "loopback_lab"} and fuzz.get("recursion"):
@@ -328,6 +341,9 @@ def validate_pipeline_input(target_url, config=None):
     from src.tools.http_fuzzing import _SPOOF_HEADERS
     if any(key.lower() in _SPOOF_HEADERS for key in fuzz.get("headers", {})):
         _fail("fuzzing_options.headers", "client-IP spoofing headers are unsupported")
+
+
+def _validate_response_filters(fuzz):
     for key in ("match_codes", "filter_codes", "filter_size", "filter_words", "filter_lines"):
         raw = fuzz.get(key)
         if raw is None:
@@ -341,6 +357,9 @@ def validate_pipeline_input(target_url, config=None):
             values = [int(part) for part in str(term).split("-")]
             if values[0] > values[-1] or (key.endswith("codes") and any(n < 100 or n > 599 for n in values)):
                 _fail("fuzzing_options." + key, "invalid numeric range")
+
+
+def _validate_fixed_proxy(fuzz, engine):
     if fuzz.get("proxy"):
         try:
             proxy = urlsplit(fuzz["proxy"])
@@ -362,10 +381,16 @@ def validate_pipeline_input(target_url, config=None):
                 raise ValueError()
         except ValueError:
             _fail("fuzzing_options.proxy", "invalid proxy URL for selected engine")
+
+
+def _validate_method(fuzz):
     if "http_method" in fuzz or "method" in fuzz:
         method = fuzz.get("http_method", fuzz.get("method"))
         if method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}:
             _fail("fuzzing_options.http_method", "unsupported HTTP method")
+
+
+def _validate_proxy_pool(fuzz, engine, target):
     from src.tools.proxy_profiles import PROXY_OPTION_KEYS
     if engine == "proxy_http":
         from src.tools.proxy_profiles import ProxyProfilePool
@@ -392,6 +417,9 @@ def validate_pipeline_input(target_url, config=None):
             _fail("fuzzing_options", "invalid proxy pool/worker/stop configuration")
     elif any(k in fuzz for k in PROXY_OPTION_KEYS):
         _fail("fuzzing_options", "proxy profile configuration requires proxy_http")
+
+
+def _validate_loopback_lab(fuzz, engine, target):
     if engine == "loopback_lab":
         from src.tools.loopback_rotation_lab import _loopback_target, _source_addresses, _CLIENT_IP_HEADERS
         try:
@@ -413,6 +441,9 @@ def validate_pipeline_input(target_url, config=None):
             _fail("fuzzing_options", "invalid loopback target, source, limits or stop configuration")
     elif "lab_source_ips" in fuzz:
         _fail("fuzzing_options.lab_source_ips", "requires loopback_lab")
+
+
+def _resolve_wordlist(c, target):
     if "wordlist" in c and "wordlist_file" in c:
         _fail("wordlist", "choose wordlist or wordlist_file, not both")
     if "wordlist_file" in c:
@@ -435,4 +466,30 @@ def validate_pipeline_input(target_url, config=None):
         _fail("wordlist_mode", "provided/merge requires an input wordlist")
     if c["wordlist_mode"] == "generated" and "wordlist" in c:
         _fail("wordlist_mode", "generated mode must not silently ignore an input wordlist")
+
+
+def validate_pipeline_input(target_url, config=None):
+    target = validate_url(target_url)
+    if "FUZZ" in target:
+        _fail("target_url", "Coordinator expects a concrete target URL, not a FUZZ template")
+    if config is None:
+        config = {}
+    if not isinstance(config, dict) or any(not isinstance(k, str) for k in config) or set(config) - _TOP:
+        _fail("config", "must be an object containing supported Coordinator options")
+    c = deepcopy(config)
+    _normalize_multi_origin(c, target)
+    _apply_limits(c)
+    _validate_strings_and_directories(c)
+    _validate_option_sections(c)
+    _validate_scope_and_auth(c, target)
+    fuzz = c.get("fuzzing_options", {})
+    _canonicalize_fuzz_aliases(fuzz)
+    engine = _resolve_fuzz_engine(fuzz)
+    _validate_engine_features(fuzz, engine)
+    _validate_response_filters(fuzz)
+    _validate_fixed_proxy(fuzz, engine)
+    _validate_method(fuzz)
+    _validate_proxy_pool(fuzz, engine, target)
+    _validate_loopback_lab(fuzz, engine, target)
+    _resolve_wordlist(c, target)
     return target, c

@@ -2,13 +2,12 @@
 Nmap Tool Helper Module — Helper chuyên trách quét cổng & dịch vụ bằng Nmap CLI / Native probe fallback.
 """
 
-import json
 import logging
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from src.tools.base_helper import BaseToolHelper, ToolResult
 
@@ -19,7 +18,7 @@ class NmapToolHelper(BaseToolHelper):
     """Tool Helper chuyên trách đóng gói và thực thi Nmap CLI."""
 
     def __init__(self):
-        self.knowledge = self._load_knowledge()
+        self.knowledge = self._load_knowledge("nmap_knowledge.json")
         super().__init__(
             name="nmap_scanning_tool",
             description="Quét cổng, nhận diện phiên bản dịch vụ Web (-sV), kiểm tra SSL/TLS và phát hiện WAF qua NSE scripts (http-enum, http-headers, http-methods, http-waf-detect).",
@@ -31,16 +30,6 @@ class NmapToolHelper(BaseToolHelper):
                 "version_detection": "bool (bật -sV)",
             },
         )
-
-    def _load_knowledge(self) -> dict:
-        kb_path = Path("knowledge/tools/nmap_knowledge.json")
-        if kb_path.exists():
-            try:
-                with open(kb_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.warning(f"Không thể đọc nmap_knowledge.json: {e}")
-        return {}
 
     def _build_cli_command(self, target_host: str, kwargs: Dict[str, Any], output_xml: str) -> List[str]:
         cmd = ["nmap", target_host]
@@ -64,13 +53,7 @@ class NmapToolHelper(BaseToolHelper):
         start_time = time.time()
         target_url = kwargs.get("target_url", "")
         if not target_url:
-            return ToolResult(
-                success=False,
-                tool_name=self.name,
-                result_data={},
-                error_message="Thiếu target_url.",
-                execution_time=time.time() - start_time,
-            )
+            return self._input_error("Thiếu target_url.", start_time)
 
         # Lấy host từ URL
         host = target_url.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]

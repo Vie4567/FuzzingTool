@@ -19,24 +19,18 @@ import asyncio
 import json
 import logging
 import re
-import ssl
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Optional
 
 from src.coordinator.logger import (
-    agent_logger,
     log_agent_error,
     log_agent_progress,
     log_agent_start,
     log_agent_success,
-    COLOR_CYAN,
-    COLOR_MAGENTA,
-    COLOR_RESET,
 )
 from src.agents.base_agent import BaseAutonomousAgent
+from src.tools.auth_manager import AuthManager
 from src.tools.registry import default_registry
 from src.tools.recon_http import ScopedReconTransport, _origin
 from src.tools.recon_records import ReconRecords
@@ -54,33 +48,10 @@ def records_stopped():
     budget = current_runtime()
     return bool(budget and budget.stop_reason)
 
-# ---------------------------------------------------------------------------
-# Attempt optional import of BeautifulSoup for richer DOM parsing
-# ---------------------------------------------------------------------------
-try:
-    from bs4 import BeautifulSoup  # type: ignore
-    _BS4_AVAILABLE = True
-except ImportError:
-    _BS4_AVAILABLE = False
-
 
 # ===========================================================================
 # Low-level HTTP helper
 # ===========================================================================
-
-def _make_ssl_ctx() -> ssl.SSLContext:
-    return ssl.create_default_context()
-
-
-_SSL_CTX = _make_ssl_ctx()
-
-_DEFAULT_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/124.0.0.0 Safari/537.36"
-)
-from src.tools.auth_manager import AuthManager
-
 
 def _fetch_sync(url: str, timeout: int = 10, extra_headers: Optional[dict] = None,
                 *, transport=None, method="GET") -> tuple[Optional[int], dict, str]:
@@ -104,7 +75,6 @@ def _ch1_header_fingerprint(headers: dict, body: str, fp_data: dict, waf_data: d
     return header_fingerprint(headers, body, fp_data, waf_data)
 
 
-
 # ===========================================================================
 # CH-2: DOM Parser & HTML Anchor Extraction
 # ===========================================================================
@@ -113,20 +83,9 @@ def _ch2_dom_parse(body: str, base_url: str, fp_data: dict) -> dict:
     return parse_dom(body, base_url, fp_data)
 
 
-
 # ===========================================================================
 # CH-3: JavaScript Bundle Analysis
 # ===========================================================================
-
-THIRD_PARTY_IGNORE = {
-    "google-analytics.com", "googletagmanager.com", "google.com", "gstatic.com",
-    "facebook.com", "facebook.net", "fbcdn.net",
-    "twitter.com", "twimg.com",
-    "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com",
-    "w3.org", "schema.org", "github.com",
-    "sentry.io", "datadoghq.com", "mixpanel.com",
-}
-
 
 def _ch3_js_analyze(js_body: str, js_patterns: dict, base_domain: str = "", *, base_url=None, source_url=None) -> dict:
     # Preserve the legacy return shape, but never fold dynamic expressions or
@@ -134,9 +93,6 @@ def _ch3_js_analyze(js_body: str, js_patterns: dict, base_domain: str = "", *, b
     from src.tools.recon_discovery import extract_javascript
     base_url = base_url or ("https://" + base_domain + "/" if base_domain else "https://unknown.invalid/")
     return extract_javascript(js_body, base_url, source_url or base_url)
-
-
-
 
 
 # ===========================================================================
@@ -319,16 +275,6 @@ def _parse_robots(content: str) -> list[str]:
     return paths
 
 
-def _parse_sitemap(content: str) -> list[str]:
-    paths = []
-    for loc in re.findall(r"<loc>([^<]+)</loc>", content, re.IGNORECASE):
-        loc = loc.strip()
-        parsed = urllib.parse.urlparse(loc)
-        if parsed.path and parsed.path != "/":
-            paths.append(parsed.path)
-    return paths
-
-
 async def _ch5_probe(base_url: str, *, transport=None) -> dict:
     result = {"paths": [], "params": [], "has_robots_txt": False, "has_sitemap": False,
               "probe_hits": [], "api_schema_urls": [], "observations": [], "parameters": []}
@@ -385,7 +331,6 @@ async def _ch5_probe(base_url: str, *, transport=None) -> dict:
     result["paths"] = target_paths(result["observations"], base_url)
     result["params"] = sorted({row["name"] for row in result["parameters"]})
     return result
-
 
 
 # ===========================================================================
@@ -465,7 +410,6 @@ async def _ch6_api_schema(schema_urls: list[str], *, transport=None) -> dict:
     result["params"] = sorted({row["name"] for row in result["parameters"]})
     result["endpoints_count"] = len({row["url"] for row in result["observations"]})
     return result
-
 
 
 # ===========================================================================
@@ -548,38 +492,6 @@ async def _ch7_error_probe(base_url: str, *, transport=None) -> dict:
 
 def _resolve_cms_backend(tech_stack: dict, cms_hints: list, meta_generator: Optional[str], **options) -> dict:
     return resolve_technologies(tech_stack, cms_hints, meta_generator, **options)
-
-
-
-# ===========================================================================
-# Aggregator
-# ===========================================================================
-
-def _aggregate(channel_results: dict) -> dict:
-    """Gộp và dedup kết quả từ tất cả các kênh."""
-    all_paths: set = set()
-    all_params: set = set()
-    source_breakdown: dict = {}
-
-    for ch, data in channel_results.items():
-        paths = data.get("paths", [])
-        params = data.get("params", [])
-        all_paths.update(
-            p for p in paths
-            if isinstance(p, str)
-            and p.startswith("/")
-            and not p.startswith("//")   # loại bỏ //external.com/...
-        )
-        all_params.update(p for p in params if isinstance(p, str) and p)
-        source_breakdown[ch] = len(paths)
-
-    return {
-        "total_paths_discovered": len(all_paths),
-        "total_params_discovered": len(all_params),
-        "paths": sorted(all_paths),
-        "params": sorted(all_params),
-        "source_breakdown": source_breakdown,
-    }
 
 
 # ===========================================================================

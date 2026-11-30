@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
 
 from src.tools.base_helper import BaseToolHelper, ToolResult
 
@@ -19,7 +18,7 @@ class ArjunToolHelper(BaseToolHelper):
     """Tool Helper chuyên trách đóng gói và thực thi Arjun CLI."""
 
     def __init__(self):
-        self.knowledge = self._load_knowledge()
+        self.knowledge = self._load_knowledge("arjun_knowledge.json")
         super().__init__(
             name="arjun_param_discovery_tool",
             description="Dò tìm các tham số HTTP GET/POST/JSON ẩn bằng Arjun CLI hoặc Native Engine.",
@@ -31,29 +30,13 @@ class ArjunToolHelper(BaseToolHelper):
             },
         )
 
-    def _load_knowledge(self) -> dict:
-        kb_path = Path("knowledge/tools/arjun_knowledge.json")
-        if kb_path.exists():
-            try:
-                with open(kb_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.warning(f"Không thể đọc arjun_knowledge.json: {e}")
-        return {}
-
     def run(self, **kwargs) -> ToolResult:
         start_time = time.time()
         target_url = kwargs.get("target_url", "")
         method = kwargs.get("method", "GET").upper()
 
         if not target_url:
-            return ToolResult(
-                success=False,
-                tool_name=self.name,
-                result_data={},
-                error_message="Thiếu target_url.",
-                execution_time=time.time() - start_time,
-            )
+            return self._input_error("Thiếu target_url.", start_time)
 
         output_dir = Path("output_samples")
         output_dir.mkdir(exist_ok=True)

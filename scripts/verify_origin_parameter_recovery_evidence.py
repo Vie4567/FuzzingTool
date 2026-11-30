@@ -71,9 +71,11 @@ def derive(entries):
         if entries[i]["role"] != "candidate":
             return {n: False for n in names}
         while i < len(entries) and len(samples) < 4 and entries[i]["role"] == "candidate" and entries[i]["parameter"] == name:
-            samples.append(entries[i]); i += 1
+            samples.append(entries[i])
+            i += 1
         while i < len(entries) and len(post) < 3 and entries[i]["role"] in {"baseline", "control"}:
-            post.append(entries[i]); i += 1
+            post.append(entries[i])
+            i += 1
         ok = (len(samples) == 4 and len(post) == 3 and all(map(usable, samples + post))
               and all(text(s["row"]["body"]).count(s["value"]) <= text(controls[0]["row"]["body"]).count(s["value"]) for s in samples)
               and samples[0]["value"] == samples[1]["value"] and samples[2]["value"] == samples[3]["value"]
@@ -102,7 +104,8 @@ def check_case(case):
         check_head = True
     previous = None
     for seq, row in enumerate(journal, 1):
-        check = dict(row); claimed = check.pop("hash")
+        check = dict(row)
+        claimed = check.pop("hash")
         need(row["seq"] == seq and row["previous"] == previous and digest(check) == claimed, f"journal chain broken at {seq}")
         previous = claimed
     if check_head:
@@ -201,7 +204,10 @@ def rehash(c):
     """Consistent rewrite (attacker with full write access): semantic checks must still fail."""
     prev = None
     for n, row in enumerate(c["journal"], 1):
-        row["seq"], row["previous"] = n, prev; row.pop("hash", None); row["hash"] = digest(row); prev = row["hash"]
+        row["seq"], row["previous"] = n, prev
+        row.pop("hash", None)
+        row["hash"] = digest(row)
+        prev = row["hash"]
     c["head"] = {"seq": len(c["journal"]), "hash": prev}
 
 
@@ -221,7 +227,8 @@ def mutations(case):
                 if e.get("unit_state") == "interrupted":
                     for cand in e["candidates"]:
                         if cand["selected"]:
-                            cand["verification"] = "verified"; return
+                            cand["verification"] = "verified"
+                            return
 
     def reopened_unit(c):
         old_units = [e["payload"]["probe"]["unit_id"] for e in c["before_journal"] if e["event"] == "reserved" and "probe" in e["payload"]]
@@ -236,7 +243,9 @@ def mutations(case):
         for i in (0, 1):
             for row in section(c, i)["requests"]:
                 if row.get("recovery_state") == "outcome_unknown":
-                    row["status_code"] = 200; row["recovery_state"] = "result_persisted"; return
+                    row["status_code"] = 200
+                    row["recovery_state"] = "result_persisted"
+                    return
 
     def dropped_measurement(c):
         verified_units = {e["unit_id"] for i in (0, 1) for e in section(c, i)["endpoints"]
@@ -267,10 +276,12 @@ def main():
     if "--negative-checks" in sys.argv:
         base = next((c for c in loaded.values() if c["ev"]["test"] == "test_crash_after_probe_reservation_is_outcome_unknown_not_resent"), None)
         if base is None:
-            ok = False; report["negative_checks"].append({"error": "base case missing"})
+            ok = False
+            report["negative_checks"].append({"error": "base case missing"})
         else:
             for name, mutate in mutations(base):
-                copy = deepcopy(base); mutate(copy)
+                copy = deepcopy(base)
+                mutate(copy)
                 errors = check_case(copy)
                 report["negative_checks"].append({"mutation": name, "detected": bool(errors), "first_error": errors[:1]})
                 ok &= bool(errors)

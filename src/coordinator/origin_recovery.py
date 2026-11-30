@@ -76,7 +76,8 @@ class RecoveryJournal:
         try:
             self.owner.seek(0, 2)
             if self.owner.tell() == 0:
-                self.owner.write(b"0"); self.owner.flush()
+                self.owner.write(b"0")
+                self.owner.flush()
             self.owner.seek(0)
             if os.name == "nt":
                 import msvcrt
@@ -85,7 +86,8 @@ class RecoveryJournal:
                 import fcntl
                 fcntl.flock(self.owner.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            self.owner.close(); self.owner = None
+            self.owner.close()
+            self.owner = None
             raise RecoveryDenied("recovery_session_locked") from None
         try:
             if self.resume:
@@ -115,11 +117,13 @@ class RecoveryJournal:
             try:
                 with open(self.directory / "journal.jsonl", "ab") as stream:
                     stream.write((json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode())
-                    stream.flush(); os.fsync(stream.fileno())
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 RunArtifacts._write_json(self.directory / "head.json", {"seq": row["seq"], "hash": row["hash"]})
             except (OSError, ValueError, TypeError):
                 self.broken = True
-                if self.runtime: self.runtime.stop_reason = "recovery_persistence_error"
+                if self.runtime:
+                    self.runtime.stop_reason = "recovery_persistence_error"
                 raise ArtifactWriteError("Cannot durably record recovery event") from None
             self.events.append(row)
         self.barrier(event, payload)
@@ -128,17 +132,21 @@ class RecoveryJournal:
     def _read(self):
         try:
             raw = (self.directory / "journal.jsonl").read_bytes()
-            if not raw.endswith(b"\n"): raise ValueError()
+            if not raw.endswith(b"\n"):
+                raise ValueError()
             rows = [json.loads(line) for line in raw.splitlines()]
             previous = None
             for seq, row in enumerate(rows, 1):
-                check = dict(row); claimed = check.pop("hash")
+                check = dict(row)
+                claimed = check.pop("hash")
                 if row["seq"] != seq or row["previous"] != previous or digest(check) != claimed:
                     raise ValueError()
                 previous = claimed
-            if not rows or rows[0]["event"] != "session": raise ValueError()
+            if not rows or rows[0]["event"] != "session":
+                raise ValueError()
             if json.loads((self.directory / "head.json").read_text(encoding="utf-8")) != {
-                    "seq": len(rows), "hash": previous}: raise ValueError()
+                    "seq": len(rows), "hash": previous}:
+                raise ValueError()
             self.events = rows
         except (OSError, ValueError, KeyError, TypeError):
             raise RecoveryDenied("recovery_journal_invalid") from None
@@ -217,18 +225,22 @@ class RecoveryJournal:
         for event in self.events:
             kind, data = event["event"], event["payload"]
             if kind == "session_finished":
-                if finished is not None: raise RecoveryDenied("recovery_session_finished")
+                if finished is not None:
+                    raise RecoveryDenied("recovery_session_finished")
                 finished = event
                 continue
-            if finished is not None: raise RecoveryDenied("recovery_session_finished")
+            if finished is not None:
+                raise RecoveryDenied("recovery_session_finished")
             if kind == "reserved":
                 reservations.append(data)
-                if data["sequence"] != len(reservations): raise RecoveryDenied("recovery_counter_mismatch")
+                if data["sequence"] != len(reservations):
+                    raise RecoveryDenied("recovery_counter_mismatch")
                 if "probe" in data or "soft404" in data:
                     continue  # Stage probe identities are validated by their stage reconcile.
                 try:
                     from .origins import canonical_origin, endpoint_observation
-                    if canonical_origin(data["url"]) != data["origin"]: raise ValueError()
+                    if canonical_origin(data["url"]) != data["origin"]:
+                        raise ValueError()
                     local.transport.check_dispatch(data["url"], data["method"])
                     if data.get("candidate_id") is not None:
                         if endpoint_observation(data["url"], method=data["method"])["endpoint_id"] != data["candidate_id"]:
@@ -244,31 +256,39 @@ class RecoveryJournal:
                 if type(seq) is not int or not 1 <= seq <= len(reservations):
                     raise RecoveryDenied("recovery_request_sequence_invalid")
                 dest = {"dispatch_started": starts, "response_headers": responses, "measurement": measurements}[kind]
-                if seq in dest: raise RecoveryDenied("recovery_duplicate_event")
+                if seq in dest:
+                    raise RecoveryDenied("recovery_duplicate_event")
                 if kind != "dispatch_started" and seq not in starts:
                     raise RecoveryDenied("recovery_missing_dispatch_evidence")
                 if kind == "measurement" and data.get("status_code") != (responses.get(seq) or {}).get("status_code"):
                     raise RecoveryDenied("recovery_response_mismatch")
                 dest[seq] = data
-            elif kind == "stop": stop = data["reason"]
+            elif kind == "stop":
+                stop = data["reason"]
             elif kind == "checkpoint":
                 try:
                     path = Path(data["path"])
                     # Only immutable files created below the session's artifact root.
-                    if not path.resolve().is_relative_to(self.directory.parent): raise ValueError()
+                    if not path.resolve().is_relative_to(self.directory.parent):
+                        raise ValueError()
                     raw = path.read_bytes()
-                    if sha256(raw).hexdigest() != data["sha256"]: raise ValueError()
+                    if sha256(raw).hexdigest() != data["sha256"]:
+                        raise ValueError()
                     saved = json.loads(raw)
-                    if saved["session_id"] != session["session_id"]: raise ValueError()
-                    if data["reservations"] != len(reservations): raise ValueError()
+                    if saved["session_id"] != session["session_id"]:
+                        raise ValueError()
+                    if data["reservations"] != len(reservations):
+                        raise ValueError()
                     snap = saved.get("runtime", {})
-                    if snap.get("http_dispatches") != len(reservations): raise ValueError()
+                    if snap.get("http_dispatches") != len(reservations):
+                        raise ValueError()
                     # An interrupted dispatcher can checkpoint its global stop
                     # before a separate stop event is committed. Never clear it.
                     if snap.get("stop_reason"):
                         stop = snap["stop_reason"]
                     expected = dict(Counter(r["origin"] for r in reservations))
-                    if snap.get("http_dispatches_by_origin") != expected: raise ValueError()
+                    if snap.get("http_dispatches_by_origin") != expected:
+                        raise ValueError()
                     if saved.get("config", {}).get("multi_origin") != authority["config"]["multi_origin"]:
                         raise ValueError()
                     for entry in saved.get("origin_contexts", {}).values():
@@ -276,14 +296,16 @@ class RecoveryJournal:
                             if record.get("status_code") is not None:
                                 seq = record.get("runtime_sequence")
                                 proof = measurements.get(seq) or responses.get(seq)
-                                if not proof or proof.get("status_code") != record["status_code"]: raise ValueError()
+                                if not proof or proof.get("status_code") != record["status_code"]:
+                                    raise ValueError()
                                 if record.get("body_complete") and (seq not in measurements or not measurements[seq]["body_complete"]):
                                     raise ValueError()
                                 if seq in measurements and any(record.get(key) != measurements[seq].get(key)
                                         for key in ("bytes_received", "body_complete", "response_time")):
                                     raise ValueError()
                     checkpoints.append((data, saved))
-                    if data["event"] == "checkpoint": self.completed_nodes.add(data["node"])
+                    if data["event"] == "checkpoint":
+                        self.completed_nodes.add(data["node"])
                 except (OSError, ValueError, KeyError, TypeError):
                     raise RecoveryDenied("recovery_checkpoint_invalid") from None
         if finished is not None:
@@ -298,7 +320,8 @@ class RecoveryJournal:
         if expired and not self.finalize_only:
             raise RecoveryDenied("recovery_deadline_expired")
         exhausted = len(reservations) >= runtime.max_requests
-        if exhausted and not self.finalize_only: raise RecoveryDenied("recovery_budget_exhausted")
+        if exhausted and not self.finalize_only:
+            raise RecoveryDenied("recovery_budget_exhausted")
         counts = Counter(r["origin"] for r in reservations)
         if any(o not in runtime.origin_limits or n > runtime.origin_limits[o] for o, n in counts.items()):
             raise RecoveryDenied("recovery_origin_counter_mismatch")
@@ -308,7 +331,8 @@ class RecoveryJournal:
         # Approval is checked against the fresh private context, never loaded as authority.
         if recovered["approved_origins"] != local.policy.public_config()["approved_origins"] or recovered["origin_policies"] != local.policy.public_config()["origin_policies"]:
             raise RecoveryDenied("recovery_scope_mismatch")
-        state.clear(); state.update(recovered)
+        state.clear()
+        state.update(recovered)
         state["config"] = deepcopy(authority["config"])
         state["config"]["artifact_root"] = str(self.directory.parent)
         runtime.started = session["started_monotonic"]
@@ -340,7 +364,8 @@ class RecoveryJournal:
         unknown = []
         for reservation in reservations:
             key = (reservation["origin"], reservation.get("candidate_id"))
-            if key[1] is None: continue  # Recon is checkpointed; never rerun.
+            if key[1] is None:
+                continue  # Recon is checkpointed; never rerun.
             seq = reservation["sequence"]
             row = runtime.origin_dispatch_records.get(key)
             if row and row.get("runtime_sequence") == seq and seq in measurements:
@@ -364,7 +389,8 @@ class RecoveryJournal:
                 "verified": None, "verification_status": "not_verified", "recorded_at_utc": utc(),
                 "recovery_state": "result_persisted" if measure else "outcome_unknown"}
             runtime.origin_dispatch_records[key] = row
-            if not measure: unknown.append(seq)
+            if not measure:
+                unknown.append(seq)
         from .telemetry import current_telemetry
         telemetry = current_telemetry()
         for phase, count in Counter(reservations[s-1]["phase"] for s in starts).items():
@@ -456,7 +482,8 @@ class RecoveryJournal:
     def reserve(self, runtime, origin, request, phase):
         if self.finalize_only:
             raise PipelineStopped("finalize_only_no_dispatch")  # before any journal write or counter change
-        if request is None: raise RecoveryDenied("recovery_request_identity_missing")
+        if request is None:
+            raise RecoveryDenied("recovery_request_identity_missing")
         self.barrier("before_reservation", request)
         self.append("reserved", {**request, "origin": origin, "phase": phase,
             "sequence": runtime.requests + 1, "reserved_at_monotonic": time.monotonic()})
@@ -468,7 +495,8 @@ class RecoveryJournal:
         path = Path(public["artifacts"]["checkpoint"])
         self.append("checkpoint", {"node": node, "event": event, "path": str(path),
             "sha256": sha256(path.read_bytes()).hexdigest(), "reservations": self.runtime.requests})
-        if event == "checkpoint": self.completed_nodes.add(node)
+        if event == "checkpoint":
+            self.completed_nodes.add(node)
 
     def reuse(self, state, node):
         if not self.restored:

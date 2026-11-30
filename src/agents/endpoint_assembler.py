@@ -20,7 +20,7 @@ import logging
 import re
 from collections import Counter
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Set, Tuple
+from typing import List, Dict, Any, Optional, Set
 from urllib.parse import urlsplit
 
 from src.coordinator.llm_logging import invoke_logged
@@ -715,7 +715,7 @@ class EndpointAssembler:
                 selected_patterns=patterns,
             )
             logger.info(
-                f"[EndpointAssembler] LLM enrichment xong: "
+                "[EndpointAssembler] LLM enrichment xong: "
                 + ", ".join(f"{k}+{len(v)}" for k, v in llm_enriched_parts.items())
             )
 
@@ -779,26 +779,3 @@ class EndpointAssembler:
         )
 
         return {"endpoints": all_endpoints, "metadata": metadata}
-
-    # ──────────────────────────────────────────────────────────────────────
-    # HELPERS TIỆN ÍCH
-    # ──────────────────────────────────────────────────────────────────────
-
-    def list_patterns(self) -> List[Dict[str, Any]]:
-        """Liệt kê tất cả patterns có trong knowledge base."""
-        patterns = self._knowledge.get("patterns", {})
-        return [
-            {
-                "id": pid,
-                "label": p.get("label", pid),
-                "description": p.get("description", ""),
-                "template": p.get("template", ""),
-                "parts": p.get("parts", []),
-                "confidence_score": p.get("confidence_score", 0),
-            }
-            for pid, p in patterns.items()
-        ]
-
-    def get_pattern_examples(self, pattern_id: str) -> List[str]:
-        """Trả về examples của một pattern cụ thể."""
-        return self._knowledge.get("patterns", {}).get(pattern_id, {}).get("examples", [])

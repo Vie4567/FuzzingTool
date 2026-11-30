@@ -8,7 +8,6 @@ Mỗi Tool có:
 - func: Hàm Python thực thi công cụ
 """
 
-import json
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
@@ -116,7 +115,7 @@ def _wrap_ch2(target_url: str, timeout: int = 10, **options) -> dict:
     return agent._redact({"ch2_dom_parser": recon._ch2_dom_parse(body, target_url, agent._fp_data)}, transport)
 
 def _wrap_ch3(target_url: str, js_script_paths: list = None, timeout: int = 10, **options) -> dict:
-    from urllib.parse import urljoin, urlsplit
+    from urllib.parse import urljoin
     recon, agent, transport = _recon_context(target_url, options)
     result = {"paths": [], "params": [], "api_origins": []}
     for path in (js_script_paths or [])[:20]:
@@ -164,11 +163,6 @@ def _wrap_wordlist_gen(tech_stack: dict, discovered_paths: list, js_endpoints: l
     from src.agents.wordlist_gen import WordlistGenAgent
     agent = WordlistGenAgent()
     return agent._generate_wordlist_internal(tech_stack, discovered_paths, js_endpoints)
-
-def _wrap_fuzzing(target_url: str, wordlist: list, waf_detected: bool = False, waf_type: str = None) -> dict:
-    from src.agents.fuzzer import FuzzingAgent
-    agent = FuzzingAgent()
-    return agent._run_fuzzing_internal(target_url, wordlist, waf_detected, waf_type)
 
 def _wrap_param_disc(target_url: str, discovered_paths: list) -> dict:
     from src.agents.param_discovery import ParamDiscoveryAgent

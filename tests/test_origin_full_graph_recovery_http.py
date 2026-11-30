@@ -5,7 +5,6 @@ SIGKILL) at journal barriers covers every Agent boundary, Report, Reflection, th
 finished session; finalize_only and already_finished are checked against the server logs. No HTTP
 mocks, Internet, provider LLM or KnowledgeStore writes. Set B42C_EVIDENCE_DIR to keep evidence.
 """
-from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -15,7 +14,6 @@ import subprocess
 import sys
 import time
 import unittest
-from urllib.parse import urlsplit
 
 from test_origin_full_graph_http import FullGraphLab, journal, read, utc, write
 from src.coordinator.artifacts import RunArtifacts
