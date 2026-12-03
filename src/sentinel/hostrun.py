@@ -27,6 +27,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 import statistics
 import threading
 import time
@@ -39,6 +40,7 @@ from src.discovery.grounding import Grounding, GroundingParams, GroundingResult
 from src.discovery.journal import AuditJournal, JournalCorrupt, SessionLock, load_checkpoint
 from src.discovery.lexicon import generic_paths, lexicon
 from src.discovery.params import ParameterProber
+from src.tools.parameter_verification import _UNSAFE_PATH
 from src.discovery.verifier import Verifier, parent_dir
 from src.engine.authorization import DispatchNotAuthorized, engine_session
 from src.engine.canary import NetworkMonitor
@@ -47,19 +49,12 @@ from . import critic, sources
 from .auth import AuthError
 from .evaluate import host_metrics
 from .graph import sync_run
-from .network import RoutedTransport, WafDetector
+from .network import STATIC_EXT, RoutedTransport, WafDetector
 from .semantics import RANK_TOP, WEIGHTS, PlanRanker, apply_action_fragments, clean_context
 from .tools import ROLE_TOOLS
 
 HIT = ("verified", "auth_required")
 STOPS = (PipelineStopped, HostUnavailable, DispatchNotAuthorized)
-
-# Asset tĩnh gần như không nhận tham số truy vấn; loại khỏi danh sách dò param và khỏi
-# mục "đường dẫn động" của báo cáo để nhường chỗ cho endpoint thật (trang sản phẩm, API...).
-STATIC_EXT = (".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
-              ".ico", ".bmp", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp4", ".webm", ".mp3",
-              ".pdf", ".zip", ".gz", ".txt", ".xml")
-
 
 def _is_dynamic(path):
     return not path.lower().endswith(STATIC_EXT)
@@ -92,6 +87,43 @@ def plan_parameter_endpoints(crawled, verified, endpoint_params):
     return ordered
 
 
+def crawl_confirmed(verifier, crawled, signatures):
+    """Trang động crawl được, mã 200, khác hẳn các đối chứng ĐÃ CÓ. Không gửi HTTP và không tính
+    vào `verified` (chưa có lần đo lặp); không có đối chứng thì không kết luận."""
+    return [p for p in crawled if _is_dynamic(p) and p in signatures and signatures[p].status == 200
+            and verifier.differs_from_known_controls(p, signatures[p])]
+
+
+_LOGIN_RX = re.compile(
+    r"(?<![a-z0-9])(login|signin|sign-in|log-in|logon|authenticate|oauth2?|openid|sso|auth|token|session)"
+    r"(?![a-z0-9])", re.I)
+_LOGIN_STRONG = {"login", "signin", "sign-in", "log-in", "logon", "authenticate", "oauth", "oauth2",
+                 "openid", "sso"}
+
+
+def find_login_endpoints(observations):
+    """Ứng viên endpoint đăng nhập suy từ quan sát recon (JS/HTML/crawl/spec), KHÔNG gửi HTTP — dò
+    chủ động endpoint đăng nhập bằng credential có thể khoá tài khoản. Path tĩnh bị loại; 'author'
+    không tính là 'auth' nhờ ranh giới token. Xếp theo điểm giảm dần rồi theo path (tất định)."""
+    found = []
+    for path, row in observations.items():
+        if not _is_dynamic(path):
+            continue
+        hints = {m.group(1).lower() for m in _LOGIN_RX.finditer(path)}
+        if not hints:
+            continue
+        methods = {str(x).upper() for x in (row.get("methods") or ())}
+        score = 5 if hints & _LOGIN_STRONG else 2
+        if hints & {"login", "signin", "sign-in", "log-in", "logon"}:
+            score += 1
+        if "POST" in methods:
+            score += 1
+        found.append({"path": path, "sources": sorted(row.get("sources") or ()),
+                      "methods": sorted(methods), "score": score, "hints": sorted(hints)})
+    found.sort(key=lambda e: (-e["score"], e["path"]))
+    return found
+
+
 @dataclass(frozen=True)
 class Params:
     rollout: str = "act"             # act | shadow (T-12.8)
@@ -120,6 +152,8 @@ class Params:
             raise ValueError("rollout must be act or shadow")
         if not 0 <= self.agents <= 6:
             raise ValueError("agents must be 0..6")
+        if not (0 <= self.param_endpoints <= 10_000 and 0 <= self.param_max_requests <= 100_000):
+            raise ValueError("param_endpoints must be 0..10000 and param_max_requests 0..100000")
         if not 0 <= self.inflight <= 16:
             raise ValueError("inflight must be 0..16")
         object.__setattr__(self, "weights", tuple(self.weights))
@@ -169,6 +203,10 @@ class _Journaled:
                       error=(result.get("error") or {}).get("error_type"), **public)
         if result.get("response_time") is not None:
             blocked = run.waf.observe(result)
+            if blocked == "tarpit" and self.engine.sentinel_healthy(run.target.host, run.target.port):
+                run.log.info("waf", "tarpit_dismissed", status=result.get("status_code"))
+                run.journal.append("waf", {"signal": "tarpit", "dismissed": "sentinel_healthy"})
+                blocked = None
             if blocked:
                 run.log.warning("waf", blocked, status=result.get("status_code"))
                 run.journal.append("waf", {"signal": blocked})
@@ -211,7 +249,9 @@ class HostRun:
         self.skip_stages, self.rewinds, self.reserved_budget = [], 0, 0
         self.stop_reason = None
         self.parameters, self.parameters_done = [], False
-        self.auth_results, self.auth_done, self.lessons = [], [], []
+        self.parameter_coverage = None
+        self.login_endpoints = None
+        self.auth_results, self.auth_done, self.auth_probed, self.lessons = [], [], [], []
         self.skip_grounding, self.verifier_state = set(), None
         self.llm_latency = []
         self._dispatch_pool = None
@@ -318,7 +358,8 @@ class HostRun:
     def _register_sentinel(self):
         first = self.grounding.fetched.get(urlsplit(self.target.url).path or "/")
         if first and 200 <= first["status_code"] < 400:
-            self.engine.register_sentinel(self.target.url, first["status_code"])
+            self.engine.register_sentinel(self.target.url, first["status_code"],
+                                          latency=first.get("response_time"))
 
     def spent(self):
         return self.requests_offset + self.budget.requests
@@ -335,8 +376,16 @@ class HostRun:
         if self.grounding is None:
             self._ground()
         if not self.stop_reason:
+            self._discover_login()
             if not self.context:
                 self._infer_context()
+            # Pha xác thực chạy SỚM — ngay sau grounding/login-discovery/context, TRƯỚC cả baseline
+            # và vòng fuzz ẩn danh: với gateway trả 401 đồng nhất, chỉ token mới tách endpoint thật
+            # khỏi tường 401, nên phải dùng token khi host còn phản hồi. Baseline + vòng fuzz gửi
+            # hàng chục request ẩn danh có thể kích WAF/breaker làm host unreachable và tiêu hết
+            # deadline trước khi tới auth nếu auth nằm sau (bằng chứng: run cab.vn 20261202, breaker
+            # nổ ở 79 request = baseline + loop, token chưa kịp dùng).
+            self._auth_early()
             if self.y_base is None:
                 self._baseline()
             if not self.planned:
@@ -387,6 +436,17 @@ class HostRun:
             self.log.warning("grounding", "empty", hint="target không trả trang nào dùng được",
                              redirects=result.redirects)
         self._checkpoint("grounding")
+
+    def _discover_login(self):
+        """Pha sớm nhất sau grounding: liệt kê ứng viên endpoint đăng nhập từ quan sát recon.
+        Thuần tính toán, không gửi HTTP. Idempotent trong một tiến trình qua cờ login_endpoints."""
+        if self.login_endpoints is not None:
+            return
+        self.phase.value = "login_discovery"
+        self.login_endpoints = find_login_endpoints(self.grounding.observations)
+        self.journal.append("login_discovery", {"candidates": self.login_endpoints})
+        self.log.info("login", "candidates", count=len(self.login_endpoints),
+                      top=[e["path"] for e in self.login_endpoints[:5]])
 
     def _absorb_grounding(self):
         result = self.grounding
@@ -477,7 +537,11 @@ class HostRun:
 
     def _record(self, candidate, verdict, branch):
         self._mark(candidate.path)
-        self.findings[candidate.path] = dict(verdict, branch=branch)
+        prior = self.findings.get(candidate.path)
+        if not (prior and prior.get("source") == "auth_probe"):
+            # Không hạ cấp kết quả auth_probe (200 có token) xuống verdict ẩn danh (401/403): auth
+            # giờ chạy sớm, vòng fuzz sau đó có thể dò lại chính path đó ẩn danh và ghi đè tín hiệu.
+            self.findings[candidate.path] = dict(verdict, branch=branch)
         hit = verdict["verdict"] in HIT
         self.ranker.update(candidate, hit)
         if hit and candidate.path not in self.confirmed:
@@ -953,6 +1017,34 @@ class HostRun:
         return None
 
     # ------------------------------------------------------------ F-9 auth -----------
+    def _auth_early(self):
+        """Pha xác thực SỚM — ngay sau plan, TRƯỚC vòng fuzz ẩn danh. Với mỗi credential: đăng nhập
+        (hoặc dùng token cấp sẵn) rồi gửi lại các endpoint client đã lộ (HAR/JS/crawl/spec) kèm token
+        qua `_probe_with_token`. Gateway trả 401 đồng nhất nên chỉ token mới tách endpoint thật (200)
+        khỏi tường 401; phải dùng token khi host còn phản hồi vì vòng fuzz có thể kích WAF/breaker làm
+        host unreachable và tiêu hết deadline/ngân sách trước khi tới auth. Idempotent qua `auth_probed`
+        (at-most-once cả khi resume); không có profile thì no-op, nên scan không-auth giữ nguyên hành vi.
+        Lỗi host giữa chừng được `_probe_with_token` nuốt qua STOPS, không làm abort pipeline."""
+        if not self.profiles or self.budget.stop_reason:
+            return
+        self.phase.value = "auth_probe"
+        for profile in self.profiles:
+            if profile.name in self.auth_probed or self.remaining() <= 10:
+                continue
+            self.auth_probed.append(profile.name)
+            try:
+                profile.headers()
+            except AuthError as exc:
+                self.log.error("auth", "profile_unusable", profile=profile.name, reason=str(exc))
+                self.journal.append("auth_unusable", {"profile": profile.name, "reason": str(exc)})
+                continue
+            engine = self._new_engine(credentials=profile.headers, label=profile.name, rate_factor=0.5)
+            http = _Journaled(self, engine, kind="auth")
+            verifier = self._new_verifier(http)
+            self._probe_with_token(http, verifier, profile, with_parameters=False)
+            self._rebuild()
+            self._checkpoint("auth_early_" + profile.name)
+
     def _differential(self):
         """Mỗi credential: gọi lại endpoint 401/403, rồi fuzz một batch dưới các prefix đó."""
         if not self.profiles or self.budget.stop_reason:
@@ -1017,8 +1109,82 @@ class HostRun:
                         self.auth_results.append(row)
                         self.journal.append("auth_diff", row)
                         self.confirmed.append(verdict["path"])   # đưa lại vào mô hình
+            if not expired:
+                if profile.name in self.auth_probed:
+                    # reveal đã chạy sớm; giờ mới dò tham số có token (tốn kém) để không bỏ đói vòng fuzz
+                    revealed = [p for p, f in sorted(self.findings.items())
+                                if f.get("source") == "auth_probe" and f.get("status_code") == 200
+                                and f.get("profile") == profile.name]
+                    self._token_parameters(http, profile, revealed)
+                else:
+                    self._probe_with_token(http, verifier, profile)
             self._rebuild()
             self._checkpoint("auth_" + str(len(self.auth_done)))
+
+    def _anon_status(self, path):
+        """Mã trạng thái khi chưa đăng nhập, lấy từ dữ liệu đã đo (không gửi thêm request)."""
+        finding = self.findings.get(path)
+        if finding is not None and finding.get("status_code") is not None:
+            return finding["status_code"]
+        fetched = self.grounding.fetched.get(path)
+        return fetched.get("status_code") if fetched else None
+
+    def _probe_with_token(self, http, verifier, profile, *, with_parameters=True):
+        """Gửi lại các đường dẫn client để lộ (HAR/JS/crawl/spec) kèm token, qua verifier có token.
+        Gateway trả 401 đồng nhất làm dò ẩn danh bị mù; chỉ token mới tách endpoint thật (200) khỏi
+        tường 401. Endpoint lộ ra là finding nguồn 'auth_probe'. Đường dẫn nhạy cảm không bao giờ gửi.
+
+        `with_parameters=False` (pha auth sớm) chỉ reveal — rẻ, tối quan trọng, phải xong trước khi
+        host chết. Dò tham số có token (tốn kém) được hoãn sang pha differential muộn qua
+        `_token_parameters`, để không chiếm ngân sách của vòng fuzz ẩn danh."""
+        hit = {p for p, f in self.findings.items() if f["verdict"] in HIT}
+        sources_ok = {"har", "javascript", "spec", "html", "robots", "sitemap", "crawl"}
+        seeded = [p for p, row in sorted(self.grounding.observations.items())
+                  if _is_dynamic(p) and not _UNSAFE_PATH.search(p) and p not in hit
+                  and (row["sources"] & sources_ok)]
+        found = []
+        for path in seeded:
+            if self.remaining() <= 6:
+                break
+            url = self.target.origin + quote(path)
+            anon = self._anon_status(path)
+            try:
+                if anon is None:
+                    anon = self.http.fetch(url).get("status_code")   # đo ẩn danh một lần
+                if anon is not None and 200 <= anon < 300:
+                    continue   # công khai: 200 cả khi chưa đăng nhập, token không phải thứ mở ra
+                result = http.fetch(url)
+                verdict = verifier.verify(url, result)
+            except STOPS as exc:
+                self.log.warning("auth", "probe_stopped", reason=str(exc.args[0]), profile=profile.name)
+                break
+            self.journal.append("auth_probe", {"path": path, "status": verdict["status_code"],
+                                               "verdict": verdict["verdict"], "profile": profile.name})
+            if verdict["verdict"] in HIT:
+                self.findings[path] = dict(verdict, branch=None, source="auth_probe", profile=profile.name)
+                if path not in self.confirmed:
+                    self.confirmed.append(path)
+                found.append(self.findings[path])
+                self.log.info("finding", "auth_probe", path=path, status=verdict["status_code"],
+                              profile=profile.name)
+        if with_parameters:
+            self._token_parameters(http, profile, [f["path"] for f in found if f["status_code"] == 200])
+        return found
+
+    def _token_parameters(self, http, profile, endpoints):
+        """Dò tham số có token trên các endpoint đã lộ. Tốn kém (tới param_max_requests), nên pha
+        auth sớm KHÔNG gọi — việc này chạy ở pha differential muộn khi vòng fuzz đã xong."""
+        if not endpoints or self.remaining() <= 6:
+            return
+        names = sorted(self.grounding.parameters) + lexicon()["parameter_seeds"]
+        prober = ParameterProber(http, self.target.origin,
+                                 max_requests=max(0, min(self.params.param_max_requests, self.remaining() - 2)),
+                                 max_endpoints=self.params.param_endpoints)
+        for item in prober.probe(endpoints, self.grounding.endpoint_parameters, names):
+            item = dict(item, profile=profile.name, source="auth_param")
+            self.parameters.append(item)
+            self.journal.append("parameter", item)
+            self.log.info("finding", "parameter", **item)
 
     # ------------------------------------------------------------ S5 parameters ------
     def _parameters(self):
@@ -1046,7 +1212,9 @@ class HostRun:
             self.journal.append("parameter", item)
             self.log.info("finding", "parameter", **item)
         self.parameters.extend(found)
-        self.log.info("params", "done", endpoints=len(endpoints), found=len(found), requests=prober.requests)
+        self.parameter_coverage = prober.coverage
+        self.log.info("params", "done", endpoints=len(endpoints), found=len(found), requests=prober.requests,
+                      **prober.coverage)
 
     # ------------------------------------------------------------ S6 lessons ---------
     def _lessons(self):
@@ -1081,7 +1249,7 @@ class HostRun:
 
     # ------------------------------------------------------------ checkpoint ---------
     _SAVED = ("observed", "crawled_ok", "confirmed", "branches", "y_base", "turn", "planned", "context",
-              "global_words", "skip_stages", "rewinds", "auth_done", "auth_results", "priors")
+              "global_words", "skip_stages", "rewinds", "auth_done", "auth_probed", "auth_results", "priors")
 
     def _checkpoint(self, name):
         with self._verify, self._state:
@@ -1161,6 +1329,12 @@ class HostRun:
     def _finish(self):
         verified = [f for _, f in sorted(self.findings.items()) if f["verdict"] == "verified"]
         auth = [f for _, f in sorted(self.findings.items()) if f["verdict"] == "auth_required"]
+        blocked = [f for _, f in sorted(self.findings.items()) if f["verdict"] == "blocked"]
+        unlocked = [f for _, f in sorted(self.findings.items()) if f.get("source") == "auth_probe"]
+        login_endpoints = (self.login_endpoints if self.login_endpoints is not None
+                           else (find_login_endpoints(self.grounding.observations) if self.grounding else []))
+        confirmed = crawl_confirmed(self.verifier, self.crawled_ok,
+                                    self.grounding.signatures) if self.grounding else []
         records_path = self.output / "journal.jsonl"
         records = [json.loads(line) for line in records_path.read_text(encoding="utf-8").splitlines()]
         metrics = host_metrics(records, total_requests=self.spent(), grounded_words=self.grounded_words,
@@ -1173,7 +1347,10 @@ class HostRun:
                   "stop_reason": self.stop_reason, "requests": self.spent(), "turns": self.turn,
                   "epoch": self.epoch, "y_base": self.y_base,
                   "tech": self._techs() if self.grounding else [], "context": self.context,
-                  "verified": verified, "auth_required": auth, "auth_differential": self.auth_results,
+                  "verified": verified, "auth_required": auth, "blocked": blocked,
+                  "unlocked_by_auth": unlocked, "login_endpoints": login_endpoints,
+                  "crawl_confirmed": confirmed, "parameter_coverage": self.parameter_coverage,
+                  "auth_differential": self.auth_results,
                   "crawled": self.crawled_ok, "crawled_endpoints": crawled_endpoints,
                   "parameters": self.parameters, "interrupted": self.interrupted,
                   "metrics": metrics, "skipped_stages": self.skip_stages,
@@ -1196,10 +1373,17 @@ def render_markdown(report):
              f"- LLM: {report['llm']['calls']} lời gọi, {report['llm']['failures']} lỗi",
              f"- Công nghệ: {', '.join(report['tech']) or '-'}; domain nghiệp vụ: "
              f"{report['context'].get('domain') or '-'}", ""]
-    for title, key in (("Endpoint đã xác minh", "verified"), ("Endpoint cần quyền (401/403)", "auth_required")):
+    for title, key in (("Endpoint đã xác minh", "verified"), ("Endpoint cần quyền (401/403)", "auth_required"),
+                       ("Trang chặn 403 (chưa kết luận endpoint tồn tại)", "blocked"),
+                       ("Endpoint chỉ mở được bằng token", "unlocked_by_auth")):
         lines += [f"## {title}", ""]
         lines += [f"- `{f['path']}` ({f['status_code']}, nhánh `{f['branch'] or 'baseline'}`)"
-                  for f in report[key]] or ["- (không có)"]
+                  for f in report.get(key, [])] or ["- (không có)"]
+        lines.append("")
+    if report.get("login_endpoints"):
+        lines += ["## Điểm đăng nhập khả nghi (ứng viên cấu hình profile `login`)", ""]
+        lines += [f"- `{e['path']}` (score {e['score']}, {', '.join(e['methods']) or 'GET?'}; "
+                  f"nguồn {', '.join(e['sources'])})" for e in report["login_endpoints"]]
         lines.append("")
     if report["auth_differential"]:
         lines += ["## So sánh theo credential", "", "| Profile | Path | Ẩn danh | Có auth |", "|---|---|---|---|"]
@@ -1208,6 +1392,9 @@ def render_markdown(report):
         lines.append("")
     lines += ["## Parameter", ""]
     lines += [f"- `{p['endpoint']}?{p['name']}=`" for p in report["parameters"]] or ["- (không có)"]
+    if report.get("parameter_coverage"):
+        lines += ["", "Độ phủ dò tham số: " + ", ".join(f"{k}={v}" for k, v in report["parameter_coverage"].items())]
+    lines += ["", f"- Trang crawl khác hẳn đối chứng: {len(report.get('crawl_confirmed', []))}"]
     lines += ["", "## Đường dẫn động crawl được", ""]
     lines += [f"- `{e['path']}`" + (f" — tham số: {', '.join(e['params'])}" if e["params"] else "")
               for e in report.get("crawled_endpoints", [])] or ["- (không có)"]

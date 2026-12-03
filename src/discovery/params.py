@@ -41,6 +41,8 @@ class ParameterProber:
         self.engine, self.origin = engine, origin
         self.max_requests, self.max_endpoints, self.names_per_endpoint = max_requests, max_endpoints, names_per_endpoint
         self.requests = 0
+        self.coverage = {"endpoints_total": 0, "endpoints_probed": 0, "unsafe_path": 0, "unstable": 0,
+                         "over_limit": 0}
 
     def _get(self, path, name, value):
         url = f"{self.origin}{quote(path)}?{urlencode([(name, value)])}"
@@ -52,28 +54,39 @@ class ParameterProber:
         body = result.get("body") or ""
         return Signature.of(result, url, extra=(name, value, quote(name), quote(value))), value in body
 
-    def _budget(self, needed=1):
-        return self.requests + needed <= self.max_requests
+    def _budget(self, needed=1, limit=None):
+        return self.requests + needed <= min(self.max_requests, self.max_requests if limit is None else limit)
 
     def probe(self, endpoints, names_by_endpoint, global_names):
-        findings = []
-        for path in endpoints[: self.max_endpoints]:
-            if _UNSAFE_PATH.search(path) or not self._budget(2):
-                continue
+        """`max_endpoints` = 0 means every endpoint. The remaining budget is split evenly over the
+        remaining endpoints, so the first ones can no longer starve the rest."""
+        findings, seen = [], self.coverage
+        safe = [p for p in endpoints if not _UNSAFE_PATH.search(p)]
+        chosen = safe[: self.max_endpoints] if self.max_endpoints else safe
+        seen.update(endpoints_total=len(endpoints), unsafe_path=len(endpoints) - len(safe),
+                    over_limit=len(safe) - len(chosen))
+        for index, path in enumerate(chosen):
+            if not self._budget(4):   # 2 control + ít nhất một tên và lần lặp
+                seen["over_limit"] += len(chosen) - index
+                break
+            share = (self.max_requests - self.requests) // (len(chosen) - index)
+            limit = self.requests + max(4, share)
             control_name = f"__sentinel_unknown_{secrets.token_hex(16)}"
             c1, c1_reflect = self._get(path, control_name, f"sentinel_{secrets.token_hex(16)}")
             c2, c2_reflect = self._get(path, control_name, f"sentinel_{secrets.token_hex(16)}")
             if c1 is None or c2 is None or _differs(c1, c2):
+                seen["unstable"] += 1
                 continue  # unstable endpoint: no trustworthy control
+            seen["endpoints_probed"] += 1
             names = list(names_by_endpoint.get(path, ())) + [n for n in global_names
                                                              if n not in names_by_endpoint.get(path, ())]
-            expanded = []
+            expanded = list(names)   # observed spellings first; style variants use what is left
             for name in names:
                 expanded.extend(mutations(name))
             expanded = [n for n in dict.fromkeys(expanded) if not _UNSAFE_NAME.search(n)][: self.names_per_endpoint]
             for name in expanded:
-                if not self._budget(2):
-                    return findings
+                if not self._budget(2, limit):
+                    break
                 sig, reflected = self._get(path, name, f"sentinel_{secrets.token_hex(16)}")
                 if sig is None:
                     continue

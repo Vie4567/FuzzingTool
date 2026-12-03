@@ -172,7 +172,8 @@ class Grounding:
             self.result.fetched[path] = {"status_code": result["status_code"],
                                          "content_type": header(result.get("headers"), "Content-Type"),
                                          "content_length": result.get("content_length"),
-                                         "outcome": result["engine"]["outcome"], "kind": kind, "valid": False}
+                                         "outcome": result["engine"]["outcome"], "kind": kind, "valid": False,
+                                         "response_time": result.get("response_time")}
             location = header(result.get("headers"), "Location")
             if 300 <= result["status_code"] < 400 and location:
                 # Redirects are never followed; keep where it points (origin + path only, no query).

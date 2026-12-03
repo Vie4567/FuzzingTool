@@ -197,6 +197,17 @@ class Soft404ComparisonTests(unittest.TestCase):
         self.assertEqual(len(result["verified"]), 1)
         self.assertEqual(result["verified"][0]["verification"], "genuine")
 
+    def test_200_candidate_is_genuine_when_missing_paths_redirect(self):
+        self.primary.mode = "redirect"
+        self.primary.responses["/weather"] = (200, "text/html", DISTINCT, {})
+        result = self.verify([self.record("/weather")])
+        self.assertEqual([r["verification"] for r in result["verified"]], ["genuine"])
+        self.assertEqual(self.secondary.observed, [])
+
+    def test_redirecting_candidate_is_not_genuine_when_missing_paths_redirect(self):
+        self.primary.mode = "redirect"
+        self.assertEqual(self.verify([self.record("/candidate")])["verified"], [])
+
     def test_homepage_matching_app_shell_is_not_discarded_as_missing_endpoint(self):
         result = self.verify([self.record("/")])
         self.assertEqual(result["verified"], [])

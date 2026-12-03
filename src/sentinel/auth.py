@@ -25,7 +25,13 @@ import time
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-TYPES = ("bearer", "cookie", "basic", "header", "oauth2", "har")
+from src.tools.http_fuzzing import _SPOOF_HEADERS
+
+TYPES = ("bearer", "cookie", "basic", "header", "oauth2", "login", "har")
+
+
+# Header do transport giữ, hoặc giả IP client (cùng danh sách với phiên bản 1).
+_FORBIDDEN_HEADERS = _SPOOF_HEADERS | {"host", "proxy-authorization"}
 
 
 class AuthError(ValueError):
@@ -44,6 +50,17 @@ def jwt_expiry(token):
         return float(data["exp"])
     except (IndexError, KeyError, ValueError, TypeError):
         return None
+
+
+def _dig(payload, dotted):
+    """Lần theo đường chấm 'a.b.c' trong JSON; None nếu không tới được."""
+    value = payload
+    for key in dotted.split("."):
+        if isinstance(value, dict):
+            value = value.get(key)
+        else:
+            return None
+    return value
 
 
 class Profile:
@@ -71,8 +88,8 @@ class Profile:
         return self._headers
 
     def refresh(self):
-        """True nếu lấy được thông tin mới (chỉ oauth2 làm mới được)."""
-        if self.spec["type"] != "oauth2":
+        """True nếu lấy được thông tin mới (oauth2 qua token_url; login thì đăng nhập lại)."""
+        if self.spec["type"] not in ("oauth2", "login"):
             return False
         self._headers = None
         self.headers()
@@ -94,11 +111,13 @@ class Profile:
             return {"Authorization": "Basic " + base64.b64encode(pair.encode()).decode()}
         if kind == "header":
             name = self.spec.get("name")
-            if not isinstance(name, str) or name.lower() in ("host", "proxy-authorization"):
+            if not isinstance(name, str) or name.lower() in _FORBIDDEN_HEADERS:
                 raise AuthError(f"profile {self.name}: invalid header name")
             return {name: self._secret("env")}
         if kind == "har":
             return self._from_har()
+        if kind == "login":
+            return self._login()
         return self._oauth2()
 
     def _from_har(self):
@@ -142,14 +161,94 @@ class Profile:
         self._expires = time.time() + lifetime if isinstance(lifetime, (int, float)) else jwt_expiry(token)
         return {"Authorization": f"Bearer {token}"}
 
+    def _login(self):
+        """F-9 (kiểu Burp): POST thông tin đăng nhập tới endpoint operator chỉ định rồi đọc token.
+        KHÔNG phải request fuzz tới target: đi thẳng qua opener riêng như oauth2. Làm mới = đăng nhập
+        lại. Thông tin đăng nhập lấy từ env (field {"env": "VAR"}) hoặc giá trị tĩnh ({"value": "x"})."""
+        url = self.spec.get("url", "")
+        parts = urlsplit(url)
+        if parts.scheme != "https" and parts.hostname not in ("127.0.0.1", "::1"):
+            raise AuthError(f"profile {self.name}: login url must be https")
+        header_name = self.spec.get("header", "Authorization")
+        if not isinstance(header_name, str) or header_name.lower() in _FORBIDDEN_HEADERS:
+            raise AuthError(f"profile {self.name}: invalid header name")
+        fmt = self.spec.get("format", "json")
+        if fmt not in ("json", "form"):
+            raise AuthError(f"profile {self.name}: login format must be json or form")
+        fields = self.spec.get("fields")
+        if not isinstance(fields, dict) or not fields:
+            raise AuthError(f"profile {self.name}: login needs a non-empty fields map")
+        body = {}
+        for name, source in fields.items():
+            if not isinstance(source, dict):
+                raise AuthError(f"profile {self.name}: field {name} must be a map")
+            if source.get("env"):
+                value = self.env.get(source["env"])
+                if not value:
+                    raise AuthError(f"profile {self.name}: environment variable for {name} is not set")
+                body[name] = value
+            elif "value" in source:
+                body[name] = source["value"]
+            else:
+                raise AuthError(f"profile {self.name}: field {name} needs env or value")
+        if fmt == "json":
+            data = json.dumps(body).encode()
+            content_type = "application/json"
+        else:
+            data = urlencode(body).encode()
+            content_type = "application/x-www-form-urlencoded"
+        method = str(self.spec.get("method", "POST")).upper()
+        try:
+            opener = build_opener(ProxyHandler({}), _NoRedirect())
+            request = Request(url, data=data, headers={"Content-Type": content_type}, method=method)
+            with opener.open(request, timeout=15) as response:
+                payload = json.loads(response.read(1024 ** 2))
+        except Exception as exc:
+            raise AuthError(f"profile {self.name}: login request failed ({type(exc).__name__})") from None
+        token = _dig(payload, self.spec.get("token_path", "access_token"))
+        if not isinstance(token, str) or not token:
+            raise AuthError(f"profile {self.name}: login response has no token at the configured path")
+        refresh_path = self.spec.get("refresh_token_path")
+        if refresh_path:
+            got = _dig(payload, refresh_path)
+            self._refresh_token = got if isinstance(got, str) and got else None
+        lifetime = payload.get("expires_in") if isinstance(payload, dict) else None
+        self._expires = time.time() + lifetime if isinstance(lifetime, (int, float)) else jwt_expiry(token)
+        scheme = self.spec.get("scheme", "Bearer")
+        prefix = (str(scheme) + " ") if scheme else ""
+        return {header_name: prefix + token}
+
+
+def profiles_from_config(data, host, *, env=None, base="."):
+    """Các profile áp cho `host`, từ cấu hình đã nạp (file hoặc dựng tại chỗ qua --login-url)."""
+    try:
+        names = data["hosts"].get(host, [])
+        return [Profile(n, data["profiles"][n], host, env=env, base=Path(base)) for n in names]
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        if isinstance(exc, AuthError):
+            raise
+        raise AuthError("auth config is unreadable or has an unknown profile") from None
+
 
 def load_profiles(path, host, *, env=None):
     """Các profile áp cho `host`, theo thứ tự trong file."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-        names = data["hosts"].get(host, [])
-        return [Profile(n, data["profiles"][n], host, env=env, base=Path(path).parent) for n in names]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        if isinstance(exc, AuthError):
-            raise
+    except (OSError, ValueError):
         raise AuthError("auth file is unreadable or has an unknown profile") from None
+    return profiles_from_config(data, host, env=env, base=Path(path).parent)
+
+
+def login_profile_config(url, fields, *, token_path="access_token", fmt="json",
+                         refresh_token_path=None, header="Authorization", scheme="Bearer"):
+    """Dựng cấu hình profile 'login' cho một host từ tham số CLI (--login-url). `fields` map tên
+    field body -> tên biến môi trường chứa giá trị. KHÔNG chứa secret: chỉ tên biến môi trường."""
+    host = urlsplit(url).hostname
+    if not host:
+        raise AuthError("login url has no host")
+    spec = {"type": "login", "url": url, "format": fmt,
+            "fields": {name: {"env": var} for name, var in fields.items()},
+            "token_path": token_path, "header": header, "scheme": scheme}
+    if refresh_token_path:
+        spec["refresh_token_path"] = refresh_token_path
+    return {"profiles": {"login": spec}, "hosts": {host: ["login"]}}

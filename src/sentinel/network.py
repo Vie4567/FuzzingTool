@@ -28,6 +28,12 @@ from urllib.request import Request, urlopen
 from src.engine.pinned_transport import EngineTransport, _connect_through
 
 ROOT = Path(__file__).resolve().parents[2]
+# Asset tĩnh gần như không nhận tham số truy vấn và thường nằm ở CDN: không đại diện cho độ trễ
+# trang động, không dò param, không vào mục "đường dẫn động" của báo cáo.
+STATIC_EXT = (".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
+              ".ico", ".bmp", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp4", ".webm", ".mp3",
+              ".pdf", ".zip", ".gz", ".txt", ".xml")
+CONTROL_MARK = "__sentinel_missing_"   # tên request đối chứng của verifier
 REROUTABLE = ("cooldown_exhausted", "sentinel_sprt_blocked", "waf_403_burst", "waf_challenge", "tarpit")
 
 
@@ -127,6 +133,9 @@ class WafDetector:
 
     def reset(self):
         self.window = deque(maxlen=self.WINDOW)
+        # Tarpit chỉ xét trang động do target trả lời cho path có nghĩa. Hai phiên thật bc464184 và
+        # ec0ef2c0 bị dừng oan vì mốc lấy từ file tĩnh và vì 404/403 của chính request đối chứng.
+        self.pages = deque(maxlen=self.WINDOW)
         self._lock = threading.Lock()
 
     def observe(self, result):
@@ -137,19 +146,23 @@ class WafDetector:
         body = (result.get("body") or "")[:5000].lower()
         challenge = status in (403, 429, 503) and any(p in body for p in self.patterns)
         directory = posixpath.dirname(urlsplit(result.get("url") or "").path or "/")
+        path = urlsplit(result.get("url") or "").path.lower()
         row = (status, result.get("content_length") or 0, challenge, result.get("response_time") or 0.0, directory)
         with self._lock:
             self.window.append(row)
+            page = CONTROL_MARK not in path and not path.endswith(STATIC_EXT)
+            if page:
+                self.pages.append(row)
             challenged = [r for r in self.window if r[2]]
             if len(challenged) >= self.CHALLENGES and len({r[4] for r in challenged}) >= self.MIN_DIRS:
                 self.window.clear()
                 return "waf_challenge"
             if len(self.window) < self.WINDOW:
                 return None
+            slow = self._tarpit() if page else False
             denied = [r for r in self.window if r[0] == 403]
-            latency = statistics.median(r[3] for r in self.window)
             if self.baseline_403 is None:
-                self.baseline_403, self.baseline_latency = len(denied) / self.WINDOW, latency
+                self.baseline_403 = len(denied) / self.WINDOW
                 return None
             p, n = self.baseline_403, self.WINDOW
             threshold = max(self.MIN_403, n * (p + 3 * math.sqrt(p * (1 - p) / n)))
@@ -158,17 +171,26 @@ class WafDetector:
                 if shapes.most_common(1)[0][1] / len(denied) >= self.SAME_SHAPE:
                     self.window.clear()
                     return "waf_403_burst"
-            if latency > 1.0 and latency > self.TARPIT_FACTOR * max(self.baseline_latency, 0.001):
-                # Chậm thôi chưa đủ: tarpit là server cố câu giờ bằng phản hồi vô ích.
-                # Chỉ tính là tarpit khi window phần lớn KHÔNG phải 2xx/3xx HOẶC thân đồng
-                # dạng (trang câu giờ đóng khuôn). 200 với nội dung đa dạng = site chậm thật.
-                healthy = sum(1 for r in self.window if 200 <= r[0] < 400)
-                shapes = Counter(r[1] // 32 for r in self.window)
-                uniform = shapes.most_common(1)[0][1] / len(self.window) >= self.SAME_SHAPE
-                if healthy / len(self.window) < 0.5 or uniform:
-                    self.window.clear()
-                    return "tarpit"
+            if slow:
+                self.window.clear()
+                self.pages.clear()
+                return "tarpit"
         return None
+
+    def _tarpit(self):
+        """Chậm thôi chưa đủ: tarpit là server cố câu giờ bằng phản hồi vô ích, tức cửa sổ phần
+        lớn KHÔNG phải 2xx/3xx HOẶC thân đồng dạng. 200 với nội dung đa dạng = site chậm thật."""
+        if len(self.pages) < self.WINDOW:
+            return False
+        latency = statistics.median(r[3] for r in self.pages)
+        if self.baseline_latency is None:
+            self.baseline_latency = latency
+            return False
+        if latency <= 1.0 or latency <= self.TARPIT_FACTOR * max(self.baseline_latency, 0.001):
+            return False
+        healthy = sum(1 for r in self.pages if 200 <= r[0] < 400)
+        shapes = Counter(r[1] // 32 for r in self.pages)
+        return healthy / self.WINDOW < 0.5 or shapes.most_common(1)[0][1] / self.WINDOW >= self.SAME_SHAPE
 
 
 def canary_probes(urls, timeout=5.0):

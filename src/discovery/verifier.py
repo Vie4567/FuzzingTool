@@ -16,7 +16,8 @@ T-6.3: a TP needs a status that does not deny existence (2xx, 3xx redirect,
 401, 403, 405; never 404/410/5xx). Discriminative signals S1 (not a fallback), S2 (status in
 {200,201,204,301,302,401,403,405} and not a baseline status), S3 (Content-Type
 differs from every control). TP requires >= 2 discriminative signals AND S4
-(a repeat request is stable). 401/403 that pass become `auth_required`.
+(a repeat request is stable). 401/403 that pass become `auth_required`;
+a 403 that is the site's generic block page becomes `blocked`, never a TP.
 A 301/302/3xx whose Location only adds a trailing slash (or echoes the request
 path) is classified `redirect`, never a TP: it is navigation to a canonical form,
 not a discovered resource, and must not count as a branch hit.
@@ -26,6 +27,7 @@ Deliberately NOT done: S5 (OPTIONS/Allow), WAF keyword-pattern controls.
 from collections import Counter
 from dataclasses import dataclass, field
 import hashlib
+import json
 import math
 import posixpath
 import re
@@ -34,6 +36,7 @@ import statistics
 from urllib.parse import quote, urlsplit
 
 from .http_util import header
+from .lexicon import KNOWLEDGE
 
 CALIB_N = 8                  # [GT] §9 prediction interval
 CV_EXTRA = 0.10              # [GT] switch threshold
@@ -58,6 +61,18 @@ _DYNAMIC = [re.compile(p, re.I | re.S) for p in (
     r"<input\b[^>]*(?:csrf|xsrf|authenticity_token)[^>]*>",
     r"<meta\b[^>]*(?:csrf|xsrf)[^>]*>")]
 _WORDS = re.compile(r"\w+")
+
+
+def _block_patterns():
+    try:
+        data = json.loads((KNOWLEDGE / "waf_signatures.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    return tuple(p.lower() for k, v in data.items() if not k.startswith("_") and isinstance(v, dict)
+                 for p in v.get("body_patterns", []) if len(p) >= 8)
+
+
+_BLOCK_PATTERNS = _block_patterns()
 
 
 def t_quantile(df):
@@ -311,6 +326,26 @@ class Verifier:
         baseline = self.baseline_for(path, own=True)
         return bool(baseline.samples) and baseline.is_fallback(sig)
 
+    def differs_from_known_controls(self, path, sig):
+        """No HTTP: True when the nearest directory that already has controls does not match."""
+        directory, ext = parent_dir(path), extension_class(path)
+        while True:
+            baseline = self.baselines.get((directory, ext, "GET"))
+            if baseline is not None and baseline.samples:
+                return not baseline.is_fallback(sig)
+            if directory == "/":
+                return False
+            directory = parent_dir(directory)
+
+    def _is_block_page(self, sig, body):
+        """A 403 that is the site's generic refusal page (WAF text, or the same page that a
+        random path got in any calibrated directory) says nothing about this path existing."""
+        text = (body or "")[:5000].lower()
+        if any(pattern in text for pattern in _BLOCK_PATTERNS):
+            return True
+        controls = [s for b in self.baselines.values() for s in b.samples if s.status == 403]
+        return bool(controls) and Baseline(("/", "", "GET"), controls).is_fallback(sig)
+
     def signals(self, sig, baseline):
         if not baseline.samples:
             return {"S1": sig.status not in (404, 410), "S2": sig.status in TP_STATUSES, "S3": False}
@@ -341,6 +376,8 @@ class Verifier:
         elif sig.status not in EXISTENCE_STATUSES:
             # Necessary condition: the server must not deny existence (404/410) or fail (5xx).
             verdict = "not_found" if sig.status in (404, 410) or sig.status is None or sig.status < 500 else "error"
+        elif sig.status == 403 and discriminative >= 2 and self._is_block_page(sig, result.get("body")):
+            verdict = "blocked"
         elif discriminative >= 2:
             again = self.engine.fetch(url)
             if again.get("attempted"):

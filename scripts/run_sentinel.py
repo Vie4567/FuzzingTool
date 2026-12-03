@@ -66,10 +66,19 @@ def parser():
     scan.add_argument("--max-turns", type=int, default=40)
     scan.add_argument("--batch", type=int, default=100)
     scan.add_argument("--seclists-dir")
+    scan.add_argument("--param-endpoints", type=int, default=10, help="Số endpoint dò tham số (0 = tất cả)")
+    scan.add_argument("--param-requests", type=int, default=200, help="Ngân sách dò tham số")
     scan.add_argument("--har", help="File HAR của phiên duyệt thủ công")
     scan.add_argument("--browser", action="store_true", help="Chạy JS bằng Chromium (mọi request qua engine)")
     scan.add_argument("--wayback", action="store_true", help="Hỏi web.archive.org (gửi tên host cho bên thứ ba)")
     scan.add_argument("--auth", help="File credential profile (không chứa secret)")
+    scan.add_argument("--login-url", help="Endpoint đăng nhập; tự dựng profile login (kiểu Burp macro)")
+    scan.add_argument("--login-field", action="append", default=[], metavar="NAME=ENVVAR",
+                      help="Map field body -> biến môi trường chứa giá trị (lặp lại; vd username=CAB_USER)")
+    scan.add_argument("--login-token-path", default="access_token",
+                      help="Đường chấm tới token trong JSON trả về (vd data.accessToken)")
+    scan.add_argument("--login-refresh-token-path", help="Đường chấm tới refresh token (tùy chọn)")
+    scan.add_argument("--login-format", choices=("json", "form"), default="json")
     scan.add_argument("--proxy-file", help="Mỗi dòng http://[user:pass@]host:port; chỉ dùng khi bị chặn")
     scan.add_argument("--max-proxy-switches", type=int, default=3)
     scan.add_argument("--canary", action="append", default=[], help="URL phát hiện mất mạng (cần >= 3)")
@@ -205,9 +214,30 @@ def cmd_scan(args):
     for name in ("har", "auth", "proxy_file", "ca_file"):
         if getattr(args, name) and not Path(getattr(args, name)).is_file():
             raise InputValidationError(f"--{name.replace('_', '-')} does not exist")
+    auth_profiles = None
+    if args.login_url:
+        if args.auth:
+            raise InputValidationError("Give either --auth or --login-url, not both")
+        from urllib.parse import urlsplit
+        parts = urlsplit(args.login_url)
+        if parts.scheme != "https" and parts.hostname not in ("127.0.0.1", "::1"):
+            raise InputValidationError("--login-url must be https (or loopback for a lab)")
+        fields = {}
+        for item in args.login_field:
+            fname, sep, var = item.partition("=")
+            if not sep or not fname.strip() or not var.strip():
+                raise InputValidationError(f"--login-field must be NAME=ENVVAR, got: {item}")
+            fields[fname.strip()] = var.strip()
+        if not fields:
+            raise InputValidationError("--login-url needs at least one --login-field NAME=ENVVAR")
+        from src.sentinel.auth import login_profile_config
+        auth_profiles = login_profile_config(args.login_url, fields, token_path=args.login_token_path,
+                                             fmt=args.login_format,
+                                             refresh_token_path=args.login_refresh_token_path)
     params = Params(rollout=args.rollout, agents=args.agents, inflight=args.inflight, max_turns=args.max_turns,
                     batch=args.batch, seclists_dir=args.seclists_dir, har=args.har, browser=args.browser,
-                    wayback=args.wayback)
+                    wayback=args.wayback, param_endpoints=args.param_endpoints,
+                    param_max_requests=args.param_requests)
     if args.check:
         targets = [args.target] if args.target else \
             [r["url"] for r in session.load(args.session, "hosts.json") if r.get("approved") is True]
@@ -242,7 +272,8 @@ def cmd_scan(args):
         results = session.scan(directory, config=config, log=log, llm=llm, params=params, lab=args.lab,
                                tls_ca_file=args.ca_file, ground_truth=truth, max_llm_calls=args.llm_calls,
                                proxies=proxies, max_proxy_switches=args.max_proxy_switches,
-                               auth_file=args.auth, canaries=args.canary, graph=graph)
+                               auth_file=args.auth, auth_profiles=auth_profiles,
+                               canaries=args.canary, graph=graph)
     except KeyboardInterrupt:
         print(f"Interrupted. Resume: scan --session \"{directory}\" (cùng giới hạn)", file=sys.stderr)
         return 130

@@ -132,6 +132,8 @@ class FfufHelperTests(unittest.TestCase):
         self.assertEqual(result.result_data["stats"]["matched_responses"], 1)
 
     def test_stops_on_429_without_repeating_with_native(self):
+        if not self.binary:
+            self.skipTest("ffuf is not installed")
         with patch("src.tools.http_fuzzing.run_http_fuzzing") as fallback:
             result = self.helper.run(target_url=self.url, wordlist=["rate", "ok", "missing"],
                                      ffuf_binary=self.binary, rate_limit=2)
@@ -262,6 +264,8 @@ class FfufHelperTests(unittest.TestCase):
         self.assertEqual(stats["response_count_scope"], "returned_ffuf_records")
 
     def test_connection_failure_is_not_success_or_fallback(self):
+        if not self.binary:
+            self.skipTest("ffuf is not installed")
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]

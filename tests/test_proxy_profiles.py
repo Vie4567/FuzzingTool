@@ -9,6 +9,7 @@ from pathlib import Path
 import select
 import socket
 import ssl
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -187,7 +188,11 @@ class ProxyProfileTests(unittest.TestCase):
         # The committed key/certificate are public test fixtures only. The CA
         # is trusted through this test's environment, never a certificate store.
         fixtures = Path(__file__).parent / "fixtures"
-        certificate = fixtures / "proxy_lab_cert.pem"
+        # OpenSSL on Windows cannot open SSL_CERT_FILE under a non-ASCII checkout path.
+        with tempfile.NamedTemporaryFile(suffix=".pem", delete=False) as copy:
+            copy.write((fixtures / "proxy_lab_cert.pem").read_bytes())
+        certificate = Path(copy.name)
+        self.addCleanup(certificate.unlink)
         key = fixtures / "proxy_lab_key.pem"
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certificate, key)

@@ -77,6 +77,15 @@ class CircuitBreaker:
         if self.state == HALF_OPEN:
             self._probe_in_flight = False
 
+    def dismiss(self):
+        """Undo the opening just made: the caller proved the host itself is healthy."""
+        if self.state == OPEN:
+            self.state, self.reopen_at = CLOSED, None
+            self.open_streak -= 1
+            self.opens -= 1
+            self._window.clear()
+            self._consecutive = 0
+
     def record(self, failed, now):
         """Returns 'closed_after_probe' when a half-open probe succeeded, else None."""
         if self.state == UNREACHABLE:

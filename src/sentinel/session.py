@@ -17,7 +17,7 @@ from uuid import uuid4
 from src.coordinator.validation import InputValidationError
 from src.engine.authorization import DispatchNotAuthorized
 from src.engine.target import authorize_target, parse_target_url, resolve_host
-from .auth import load_profiles
+from .auth import load_profiles, profiles_from_config
 from .brain import Brain
 from .hostrun import HostRun, Params, SessionRefused
 from .network import ProxyRouter, canary_probes
@@ -84,7 +84,7 @@ def host_directory(directory, target):
 
 def scan(directory, *, config, log, llm=None, params=None, lab=(), tls_ca_file=None, ground_truth=None,
          max_llm_calls=60, engine_params=None, resolver=resolve_host, proxies=(), max_proxy_switches=3,
-         auth_file=None, canaries=(), graph=None, env=None):
+         auth_file=None, auth_profiles=None, canaries=(), graph=None, env=None):
     directory = Path(directory)
     approved = [r for r in load(directory, "hosts.json") if r.get("approved") is True]
     if not approved:
@@ -101,7 +101,12 @@ def scan(directory, *, config, log, llm=None, params=None, lab=(), tls_ca_file=N
             if target.host != row["host"]:
                 raise InputValidationError("url and host differ in hosts.json")
             grant = authorize(target, lab=lab, rate_ceiling=config["http_rate_limit"], resolver=resolver)
-            profiles = load_profiles(auth_file, target.host, env=env) if auth_file else []
+            if auth_file:
+                profiles = load_profiles(auth_file, target.host, env=env)
+            elif auth_profiles:
+                profiles = profiles_from_config(auth_profiles, target.host, env=env)
+            else:
+                profiles = []
             router = ProxyRouter(proxies, log=log.bind(host=f"{target.host}:{target.port}"),
                                  max_switches=max_proxy_switches) if proxies else None
             log.info("guard", "host_allowed", target=target.host, port=target.port,

@@ -460,7 +460,13 @@ def verify_soft404(target_url, records, *, headers=None, allowed_origins=None,
                     break
             group["private_controls"] = private_controls
             if len(private_controls) == controls:
-                if not all(usable(item) for item in private_controls):
+                redirects = {item["status_code"] for item in private_controls}
+                if len(redirects) == 1 and redirects <= {301, 302, 303, 307, 308} and not any(
+                        item["error"] for item in private_controls):
+                    # Missing paths redirect (never followed): a 200 answer differs by status alone.
+                    group["redirecting"] = group["stable"] = True
+                    group["reason"] = "stable_redirect"
+                elif not all(usable(item) for item in private_controls):
                     group["reason"] = "unsafe_or_incomplete_controls"
                 elif len({(item["status_code"], item["content_type"]) for item in private_controls}) != 1:
                     group["reason"] = "unstable_control_status_or_type"
@@ -498,6 +504,9 @@ def verify_soft404(target_url, records, *, headers=None, allowed_origins=None,
         if not usable(candidate) or candidate["status_code"] != 200:
             reason = "candidate_login_or_challenge" if candidate.get("features", {}).get("login_or_challenge") else "unsafe_or_incomplete_candidate"
             classify(row, "inconclusive", reason, evidence=evidence, performed=True)
+            continue
+        if group.get("redirecting"):
+            classify(row, "genuine", "distinct_from_redirecting_controls", evidence=evidence, performed=True)
             continue
         comparisons = [_compare(candidate, control) for control in group["private_controls"]]
         evidence["comparisons"] = comparisons

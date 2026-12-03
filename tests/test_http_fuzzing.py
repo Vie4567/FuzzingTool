@@ -7,7 +7,9 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.request import ProxyHandler, build_opener
 
+from src.tools import http_fuzzing
 from src.tools.http_fuzzing import run_http_fuzzing
 from src.coordinator.runtime import runtime_session
 from src.coordinator.telemetry import telemetry_session
@@ -202,7 +204,11 @@ class RealHttpTests(unittest.TestCase):
         self.assertEqual(data["errors"], [])
 
     def test_shared_pipeline_deadline_preserves_reason_and_dispatch_count(self):
-        with runtime_session({"http_rate_limit": 1, "pipeline_timeout_seconds": 0.1}), \
+        # Building an opener loads the TLS store (about 0.1 s here), i.e. the whole deadline
+        # under test: build it before the clock starts.
+        opener = build_opener(ProxyHandler({}), http_fuzzing._NoRedirect())
+        with patch.object(http_fuzzing, "build_opener", return_value=opener), \
+             runtime_session({"http_rate_limit": 1, "pipeline_timeout_seconds": 0.1}), \
              telemetry_session() as telemetry:
             data = self.run_engine(["one", "two"])
         self.assertEqual(data["stop_reason"], "pipeline_deadline")

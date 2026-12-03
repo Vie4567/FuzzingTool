@@ -81,6 +81,8 @@ class _Host:
         self.stop_reason = None
         self.since_sentinel = 0
         self.sentinel = None  # (url, expected_status)
+        self.sentinel_latency = None  # seconds, measured when the sentinel was first fetched
+        self.breaker_opened_by_5xx = False
         self.requests = 0
         self.cooldown_until = None
         self.cooldown_streak = 0
@@ -230,12 +232,13 @@ class RequestEngine:
         return transport.fetch_result(url, timeout=timeout, method=method)
 
     # -- public API ----------------------------------------------------------------------
-    def register_sentinel(self, url, expected_status=200):
+    def register_sentinel(self, url, expected_status=200, *, latency=None):
         """Known-stable path re-requested every M requests (§13). Must be authorized."""
         host, _address, _port = require_dispatch_authorization(url, "GET")
         if type(expected_status) is not int or not 100 <= expected_status <= 599:
             raise ValueError("expected_status must be an HTTP status code")
-        self._host(host).sentinel = (url, expected_status)
+        state = self._host(host)
+        state.sentinel, state.sentinel_latency = (url, expected_status), latency
 
     def host_state(self, host):
         state = self._hosts.get(host)
@@ -282,6 +285,14 @@ class RequestEngine:
                         and self._cooldown_remaining(state) <= 0):
                     state.since_sentinel = 0
                     sentinel_due = True
+            opened_by_5xx, state.breaker_opened_by_5xx = state.breaker_opened_by_5xx, False
+        if opened_by_5xx and state.sentinel:
+            # 5xx on guessed paths is the application's answer, not proof of a broken host:
+            # only a failing sentinel keeps the breaker open.
+            if self._probe_sentinel(host, port, state).get("status_code") == state.sentinel[1]:
+                with self._lock:
+                    state.breaker.dismiss()
+                self._emit("breaker_dismissed", host=host, reason="sentinel_healthy")
         if sentinel_due:
             self._check_sentinel(host, port, state)
         return result
@@ -323,6 +334,7 @@ class RequestEngine:
             self._emit("breaker_closed", host=host)
         if state.breaker.state != previous and state.breaker.state in ("open", UNREACHABLE):
             self._emit("breaker_" + state.breaker.state, host=host, open_streak=state.breaker.open_streak)
+            state.breaker_opened_by_5xx = state.breaker.state == "open" and outcome == "server_error"
             if state.breaker.state == UNREACHABLE:
                 state.state = UNREACHABLE_HOST
         latency = result.get("response_time") if result.get("status_code") is not None else None
@@ -348,6 +360,24 @@ class RequestEngine:
                 self._emit("cooldown", host=host, seconds=delay, streak=state.cooldown_streak)
         elif outcome != "connection_error":
             state.cooldown_streak = 0
+
+    def _probe_sentinel(self, host, port, state):
+        """One extra sentinel request (budget, rate and stop rules apply) outside the SPRT."""
+        result = self._dispatch(state.sentinel[0], "GET", host, port, state)
+        with self._lock:
+            self._observe(host, state, result)
+        return result
+
+    def sentinel_healthy(self, host, port):
+        """True only when the sentinel answers its expected status at a normal speed: at most
+        max(1 s, 3 x its first latency). Fails closed without a latency reference."""
+        state = self._host(host)
+        if state.state != SCANNING or state.sentinel is None or state.sentinel_latency is None:
+            return False
+        result = self._probe_sentinel(host, port, state)
+        return (result.get("status_code") == state.sentinel[1]
+                and result.get("response_time") is not None
+                and result["response_time"] <= max(1.0, 3 * state.sentinel_latency))
 
     def _check_sentinel(self, host, port, state):
         url, expected = state.sentinel

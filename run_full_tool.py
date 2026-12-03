@@ -32,6 +32,8 @@ config = {
     "max_wordlist_entries": 10,
     "run_all_modules": True,
     "fuzzing_options": {
+        # "auto" sẽ chọn ffuf nếu máy có cài; ffuf không dùng ngân sách/tốc độ HTTP chung.
+        "engine": "python_http",
         "timeout_seconds": 5,
         "rate_limit": 2,
         "max_requests": 10,

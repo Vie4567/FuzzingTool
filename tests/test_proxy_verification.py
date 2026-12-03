@@ -290,7 +290,8 @@ class ProxyVerificationTests(unittest.TestCase):
                 with runtime_session(_RUNTIME) as runtime, telemetry_session() as telemetry:
                     self.establish_pool()
                     before = len(self.target.observed)
-                    runtime.next_start = time.monotonic() + .12
+                    # Far enough that transport setup (about 0.1 s) cannot use up the wait.
+                    runtime.next_start = time.monotonic() + 30
                     result = self.verify(module, max_duration_seconds=.02)
                     self.assertEqual(result["stop_reason"], "max_duration")
                     self.assertEqual(result["stats"]["total_requests"], 0)
