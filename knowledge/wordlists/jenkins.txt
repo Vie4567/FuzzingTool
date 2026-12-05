@@ -1,9 +1,45 @@
+# Jenkins — auth, CLI, API, quản trị, script console (RCE), metadata.
+/
 /login
+/logout
+/signup
 /j_acegi_security_check
-/api/json
-/api/xml
+/whoAmI/
+/asynchPeople/
+/user/admin/
+/people/api/json
 /manage
-/script
+/manage/
+/configure
+/configureSecurity/
+/systemInfo
+/log/all
+/securityRealm/
+/securityRealm/user/admin/
+# API
+/api/json
+/api/json?pretty=true
+/api/xml
 /computer/api/json
+/queue/api/json
 /pluginManager/api/json
+/crumbIssuer/api/json
+/metrics/
+/descriptorByName/
+# CLI / script (RCE)
+/cli
+/jnlpJars/jenkins-cli.jar
+/script
+/scriptText
+# job / scm
+/job/
+/view/all/
+/git/
+/wsagents/
 /credentials/
+# misc
+/oops
+/env-vars.html
+/static/
+/robots.txt
+/favicon.ico

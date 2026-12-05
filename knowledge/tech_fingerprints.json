@@ -45,7 +45,10 @@
     "_rails_session":     "rails",
     "__utma":             "google_analytics",
     "_ga":                "google_analytics",
-    "cf_clearance":       "cloudflare_waf"
+    "cf_clearance":       "cloudflare_waf",
+    "X-Magento-Vary":     "magento",
+    "mage-cache-sessid":  "magento",
+    "mage-messages":      "magento"
   },
 
   "dom_attributes": {
@@ -57,7 +60,9 @@
     "__GATSBY":        "gatsby",
     "svelte":          "svelte",
     "id=wp-":          "wordpress",
-    "class=drupal-":   "drupal"
+    "class=drupal-":   "drupal",
+    "data-mage-init":  "magento",
+    "x-magento-init":  "magento"
   },
 
   "body_patterns": {
@@ -69,7 +74,11 @@
     "django":                "django",
     "/__next":               "next_js",
     "/_nuxt":                "nuxt_js",
-    "ng-app":                "angular"
+    "ng-app":                "angular",
+    "/static/version":       "magento",
+    "Magento_":              "magento",
+    "mage/cookies":          "magento",
+    "Magento, Inc.":         "magento"
   },
 
   "path_patterns": {
@@ -81,6 +90,9 @@
     "/_profiler":   "symfony",
     "/_debug_toolbar": "django",
     "/rails/info":  "rails",
-    "/__debug__":   "django"
+    "/__debug__":   "django",
+    "/customer/section/load": "magento",
+    "/pub/static":  "magento",
+    "/rest/V1":     "magento"
   }
 }

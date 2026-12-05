@@ -55,6 +55,9 @@ from .tools import ROLE_TOOLS
 
 HIT = ("verified", "auth_required")
 STOPS = (PipelineStopped, HostUnavailable, DispatchNotAuthorized)
+# Thứ tự ưu tiên reveal auth-sớm: endpoint do operator seed (HAR/spec) đáng tin nhất, rồi mới tới
+# path tự quan sát (robots/sitemap/crawl/html/JS). Dùng khi trần reveal cắt bớt (xem _probe_with_token).
+_SOURCE_RANK = {"har": 0, "spec": 1, "robots": 2, "sitemap": 3, "crawl": 4, "html": 5, "javascript": 6}
 
 def _is_dynamic(path):
     return not path.lower().endswith(STATIC_EXT)
@@ -142,6 +145,8 @@ class Params:
     param_max_requests: int = 200    # [CS]
     param_endpoints: int = 10        # [CS]
     auth_batch: int = 50             # [TN] candidate fuzz thêm cho mỗi credential
+    reveal_share: float = 0.25       # [CS] trần ngân sách reveal auth-sớm = phần của B (xem _probe_with_token)
+    reveal_min: int = 24             # [CS] sàn tuyệt đối để budget nhỏ vẫn reveal đủ HAR seed
     seclists_dir: str = None
     har: str = None
     browser: bool = False
@@ -154,6 +159,8 @@ class Params:
             raise ValueError("agents must be 0..6")
         if not (0 <= self.param_endpoints <= 10_000 and 0 <= self.param_max_requests <= 100_000):
             raise ValueError("param_endpoints must be 0..10000 and param_max_requests 0..100000")
+        if not (0.0 <= self.reveal_share <= 1.0 and self.reveal_min >= 0):
+            raise ValueError("reveal_share must be 0..1 and reveal_min >= 0")
         if not 0 <= self.inflight <= 16:
             raise ValueError("inflight must be 0..16")
         object.__setattr__(self, "weights", tuple(self.weights))
@@ -1139,12 +1146,22 @@ class HostRun:
         `_token_parameters`, để không chiếm ngân sách của vòng fuzz ẩn danh."""
         hit = {p for p, f in self.findings.items() if f["verdict"] in HIT}
         sources_ok = {"har", "javascript", "spec", "html", "robots", "sitemap", "crawl"}
-        seeded = [p for p, row in sorted(self.grounding.observations.items())
-                  if _is_dynamic(p) and not _UNSAFE_PATH.search(p) and p not in hit
-                  and (row["sources"] & sources_ok)]
+        candidates = [(p, row) for p, row in self.grounding.observations.items()
+                      if _is_dynamic(p) and not _UNSAFE_PATH.search(p) and p not in hit
+                      and (row["sources"] & sources_ok)]
+        # Ưu tiên nguồn do chuyên gia cung cấp (HAR/spec) rồi tới robots/sitemap/crawl/html/JS:
+        # khi chạm trần ngân sách, các endpoint quý nhất (do operator seed) vẫn được reveal trước,
+        # không bị path rác xếp trước theo alphabet (vd /abbr.htm) chiếm chỗ.
+        seeded = [p for p, _ in sorted(candidates,
+                  key=lambda pr: (min((_SOURCE_RANK.get(s, 9) for s in pr[1]["sources"]), default=9), pr[0]))]
+        # Trần ngân sách reveal = phần của ngân sách toàn cục B. reveal là phụ so với fuzz có định
+        # hướng, nên không được hút cạn: trên API nhỏ (cab.vn: vài path seed) không bao giờ chạm trần,
+        # còn trên storefront lớn (hàng trăm path quan sát) nó chừa sàn cho baseline + vòng fuzz.
+        reveal_cap = max(self.params.reveal_min, int(self.params.reveal_share * self.budget.max_requests))
+        reveal_start = self.budget.requests
         found = []
         for path in seeded:
-            if self.remaining() <= 6:
+            if self.remaining() <= 6 or (self.budget.requests - reveal_start) >= reveal_cap:
                 break
             url = self.target.origin + quote(path)
             anon = self._anon_status(path)

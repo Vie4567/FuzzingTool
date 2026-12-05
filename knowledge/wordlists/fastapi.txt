@@ -1,16 +1,46 @@
-# FastAPI — tài liệu OpenAPI, health, path thường gặp
+# FastAPI (Python/Starlette) — OpenAPI docs, auth, router & health thường gặp.
 /docs
 /docs/oauth2-redirect
 /redoc
 /openapi.json
+/api/openapi.json
 /api/v1/openapi.json
+/swagger
+/swagger.json
+# auth
+/token
+/auth/token
+/auth/login
+/auth/register
+/login
+/logout
+# router phổ biến
 /api/
 /api/v1/
+/api/v2/
+/api/latest/
+/users/
+/users/me
+/items/
+/admin/
+/ws
+/graphql
+# vận hành
 /health
 /healthz
+/healthcheck
 /readiness
 /liveness
+/ping
+/status
+/version
+/info
 /metrics
+/debug
+# static / file nguồn
+/static/
+/favicon.ico
 /.env
 /requirements.txt
+/main.py
 /.git/config

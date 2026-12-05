@@ -1,3 +1,5 @@
+> ⚠️ **LỊCH SỬ— CODE ĐÃ GỠ.** Pipeline LangGraph V1 và runner multi-origin (B1–B6) đã bị gỡ khỏi `src/coordinator/` (giờ chỉ còn hạ tầng dùng chung). Tài liệu này giữ lại làm **lịch sử thiết kế**; các module/đường dẫn mô tả bên dưới không còn trong mã nguồn. Engine hiện tại là V2 (`src/sentinel`, `src/discovery`, `src/engine`) — xem `CLAUDE.md`.
+
 # B4.1 — Multi-Origin Parameter Discovery & Verification (Agent 4)
 
 B4.1 cho Agent 4 (`ParamDiscoveryAgent`) tiêu thụ **phản hồi HTTP mà Agent 3 đã

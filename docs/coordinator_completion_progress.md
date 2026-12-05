@@ -1,3 +1,5 @@
+> ⚠️ **LỊCH SỬ— CODE ĐÃ GỠ.** Pipeline LangGraph V1 và runner multi-origin (B1–B6) đã bị gỡ khỏi `src/coordinator/` (giờ chỉ còn hạ tầng dùng chung). Tài liệu này giữ lại làm **lịch sử thiết kế**; các module/đường dẫn mô tả bên dưới không còn trong mã nguồn. Engine hiện tại là V2 (`src/sentinel`, `src/discovery`, `src/engine`) — xem `CLAUDE.md`.
+
 # Hoàn thiện Coordinator — tiến độ 2026-11-03
 
 ## Cập nhật kiểm thử cab.vn ngày 04/11/2026

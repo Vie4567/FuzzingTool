@@ -1,6 +1,7 @@
 """Cooperative deadlines and a shared HTTP dispatch budget for one pipeline.
 
-Use run_pipeline_supervised for a hard wall-clock bound, including blocked I/O.
+The deadline here is cooperative; run the pipeline in a worker process for a
+hard wall-clock bound that also covers blocked I/O.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar

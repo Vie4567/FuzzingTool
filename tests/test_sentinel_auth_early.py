@@ -247,5 +247,94 @@ class HostileGatewayTests(unittest.TestCase):
         self.assertTrue(self.gw.authed_real, "server chưa từng nhận request REAL có token")
 
 
+DECOYS = [f"/dcy{i:03d}" for i in range(80)]   # alphabet xếp TRƯỚC "/v1/..." REAL
+
+
+class CapGateway(BaseHTTPRequestHandler):
+    """Storefront-nhiều-path: `/` link tới 80 path decoy (401 cả khi có token = bẫy nuốt budget);
+    chỉ REAL (seed qua HAR) mở bằng token. Dùng kiểm chứng trần reveal + ưu tiên nguồn HAR."""
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        if urlsplit(self.path).path != LOGIN_PATH:
+            return _out(self, 404, {"error": "not_found"})
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length) or b"{}")
+        if body.get("username") != ACCOUNT["username"] or body.get("password") != ACCOUNT["password"]:
+            return _out(self, 401, {"error": "invalid_credentials"})
+        return _out(self, 200, {"data": {"accessToken": make_jwt(time.time() + 3600)}})
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        authed = self.headers.get("Authorization", "").startswith("Bearer ")
+        if path == "/":
+            links = "".join(f'<a href="{d}">x</a>' for d in DECOYS)
+            html = f"<html><body>{links}</body></html>".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            return self.wfile.write(html)
+        if authed and path in REAL:
+            return _out(self, 200, {"resource": path, "data": [1, 2, 3]})
+        if path in REAL or path in DECOYS:
+            return _out(self, 401, {"error": "unauthorized"})   # decoy: 401 CẢ khi có token
+        return _out(self, 404, {"error": "not_found"})
+
+
+class RevealBudgetCapTests(unittest.TestCase):
+    """Trần reveal (reveal_share·B) ngăn pha auth-sớm hút cạn ngân sách, chừa sàn cho vòng fuzz;
+    ưu tiên nguồn giữ cho endpoint HAR được reveal trước 80 decoy xếp-alphabet-trước."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.gw = ThreadingHTTPServer(("127.0.0.1", 0), CapGateway)
+        cls.gw.daemon_threads = True
+        cls.origin = f"http://127.0.0.1:{cls.gw.server_port}"
+        cls.thread = threading.Thread(target=cls.gw.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.gw.shutdown()
+        cls.gw.server_close()
+        cls.thread.join(timeout=2)
+
+    def test_reveal_cap_leaves_budget_for_fuzz_and_keeps_har_priority(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        _setup_session(d, self.origin, self.gw.server_port)
+        budget = 300
+        config = {"http_max_requests": budget, "http_rate_limit": 50, "http_timeout_seconds": 3,
+                  "pipeline_timeout_seconds": 90}
+        result = session.scan(d, config=config, log=DebugLog(console="off"),
+                              params=Params(agents=1, max_turns=8, reveal_share=0.25, reveal_min=24,
+                                            har=str(d / "h.har")),
+                              lab=[f"127.0.0.1:{self.gw.server_port}"],
+                              auth_file=d / "a.json", env={"U": "alice", "P": "s3cr3t-pw"})[0]
+        self.assertEqual(result["status"], "done")
+        report = json.loads(next(d.glob("hosts/*/report.json")).read_text(encoding="utf-8"))
+
+        # (1) Ưu tiên HAR: REAL (seed HAR, rank 0) được reveal dù 80 decoy xếp alphabet trước.
+        unlocked = {f["path"] for f in report.get("unlocked_by_auth", [])}
+        self.assertTrue(REAL & unlocked,
+                        f"endpoint HAR phải được reveal trước decoy dưới trần: {report.get('unlocked_by_auth')}")
+
+        # (2) Reveal KHÔNG hút cạn: pha fuzz còn budget -> có nhánh budget>0 (bất biến bị hỏng trước fix).
+        branch_budget = max((b.get("budget") or 0) for b in report.get("branches", [])) if report.get("branches") else 0
+        self.assertGreater(branch_budget, 0,
+                           f"vòng fuzz phải còn ngân sách sau reveal; branches={report.get('branches')}")
+
+        # (3) Trần reveal được tôn trọng: số auth_probe thực tế <= reveal_cap (max(24, 0.25*B)).
+        jpath = next(d.glob("hosts/*/journal.jsonl"))
+        auth_probes = sum(1 for line in jpath.read_text(encoding="utf-8").splitlines()
+                          if line and json.loads(line).get("kind") == "auth_probe")
+        reveal_cap = max(24, int(0.25 * budget))
+        self.assertLessEqual(auth_probes, reveal_cap,
+                             f"reveal vượt trần: {auth_probes} auth_probe > cap {reveal_cap}")
+
+
 if __name__ == "__main__":
     unittest.main()

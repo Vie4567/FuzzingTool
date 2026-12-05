@@ -1,29 +1,51 @@
-3fexe.asp
-ASpy.asp
-EFSO.asp
-RemExp.asp
-aspxSH.asp
-aspxshell.aspx
-aspydrv.asp
-cmd.asp
-cmd.aspx
-cmdexec.aspx
-elmaliseker.asp
-filesystembrowser.aspx
-fileupload.aspx
-ntdaddy.asp
-spexec.aspx
-sql.aspx
-tool.asp
-toolaspshell.asp
-up.asp
-zehir.asp
-zehir.aspx
-zehir4.asp
-zehir4.aspx
-samples/
-samples/web.config
-samples/elmah.config
-tests/package.config
-tools/
-tools/NuGet.exe
+# ASP.NET / ASP.NET Core / IIS — cấu hình, handler .axd, API, Blazor.
+# (Thay danh sách webshell cũ bằng path cấu trúc thật phục vụ khám phá.)
+/default.aspx
+/web.config
+/web.config.bak
+/Web.Debug.config
+/Web.Release.config
+/global.asax
+/global.asax.bak
+/packages.config
+/appsettings.json
+/appsettings.Development.json
+/appsettings.Production.json
+/PrecompiledApp.config
+# thư mục runtime / nguồn
+/bin/
+/App_Data/
+/App_Code/
+/App_GlobalResources/
+/App_Browsers/
+/wwwroot/
+/.vs/
+/obj/
+# HTTP handler .axd
+/trace.axd
+/elmah.axd
+/glimpse.axd
+/webresource.axd
+/scriptresource.axd
+# SignalR / Blazor
+/signalr/
+/signalr/hubs
+/_framework/
+/_framework/blazor.boot.json
+/_blazor
+# API / docs
+/api/
+/api/values
+/swagger
+/swagger/ui/index
+/swagger/v1/swagger.json
+/odata/
+/graphql
+/health
+# auth / trang
+/login.aspx
+/account/login
+/admin/
+/404.aspx
+/error.aspx
+/report.aspx

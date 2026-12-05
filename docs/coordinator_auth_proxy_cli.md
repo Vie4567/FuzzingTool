@@ -1,3 +1,5 @@
+> ⚠️ **LỊCH SỬ— CODE ĐÃ GỠ.** Pipeline LangGraph V1 và runner multi-origin (B1–B6) đã bị gỡ khỏi `src/coordinator/` (giờ chỉ còn hạ tầng dùng chung). Tài liệu này giữ lại làm **lịch sử thiết kế**; các module/đường dẫn mô tả bên dưới không còn trong mã nguồn. Engine hiện tại là V2 (`src/sentinel`, `src/discovery`, `src/engine`) — xem `CLAUDE.md`.
+
 # Chạy Coordinator với token và lựa chọn tuyến HTTP
 
 Mặc định runner dùng `python_http` trực tiếp, không lấy danh sách proxy và không xoay proxy. Lựa chọn này cho phép Coordinator kiểm soát từng dispatch trong ngân sách HTTP chung. Proxy chỉ bật khi người chạy chọn rõ `--proxy-source manual` hoặc `proxyscrape`.

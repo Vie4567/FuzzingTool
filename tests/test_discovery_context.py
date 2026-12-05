@@ -199,19 +199,3 @@ class DiscoveryContextTests(unittest.TestCase):
         self.assertEqual([r["url"] for r in context["observations"]], [A + "/api/public"])
         self.assertNotIn("fixture-private", str(result))
         self.assertNotIn("REDACTED", str(context))
-
-    def test_coordinator_handoff_merges_context_without_changing_approval(self):
-        from src.coordinator import graph
-        state = {**origin_state(A), "target_url": A, "config": {}, "agent_statuses": {},
-                 "audit_log": [], "error_log": [], "recon_profile": {}, "recon_execution": {}}
-        data = self.parse('fetch("' + B + '/users", {method:"POST"})')
-        result = {"tech_stack": {}, "discovered_paths": [], "discovery_context": data,
-                  "execution": {"status": "completed", "stats": {"attempted_requests": 1,
-                                "responses_received": 1}, "errors": []}}
-        with patch.object(graph, "_get_decision_engine", return_value=None), \
-                patch.object(graph, "TechReconAgent") as factory:
-            factory.return_value.execute.return_value = result
-            graph.run_tech_recon(state)
-        self.assertEqual(state["approved_origins"], [A])
-        self.assertEqual(state["origin_contexts"][B]["endpoints"][0]["method"], "POST")
-        self.assertEqual(state["origin_execution_mode"], "legacy_untracked")

@@ -1,20 +1,45 @@
-# Ghost CMS — đường dẫn cố định
+# Ghost CMS — admin SPA, Content/Admin API (nhiều phiên bản), members, theme.
 /ghost/
+/ghost/#/signin
+/ghost/#/setup
 /ghost/api/
+# Content API
 /ghost/api/content/
 /ghost/api/content/posts/
+/ghost/api/content/pages/
+/ghost/api/content/tags/
+/ghost/api/content/authors/
 /ghost/api/content/settings/
-/ghost/api/v3/admin/
+/ghost/api/v3/content/
+/ghost/api/v4/content/posts/
+/ghost/api/v5/content/posts/
+# Admin API
 /ghost/api/admin/
+/ghost/api/admin/site/
+/ghost/api/admin/session/
+/ghost/api/admin/users/me/
+/ghost/api/v3/admin/
+# members
 /members/
 /members/api/
 /members/api/member/
-/content/
-/content/images/
+/members/api/session
+/members/api/send-magic-link/
+/webmentions/receive/
+# public route / theme
+/rss/
+/feed/
+/author/
+/tag/
+/page/1/
 /sitemap.xml
 /sitemap-pages.xml
 /sitemap-posts.xml
-/rss/
+/content/
+/content/images/
+/content/themes/
+/content/settings/routes.yaml
 /robots.txt
 /.well-known/
 /favicon.ico
+/humans.txt

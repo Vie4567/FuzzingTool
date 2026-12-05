@@ -1,17 +1,62 @@
+# Ruby on Rails — config bí mật, route hệ thống, health, engine phổ biến.
 /.env
 /Gemfile
 /Gemfile.lock
+/Rakefile
+/config.ru
+/.git/config
+# config nhạy cảm
+/config/
+/config/application.rb
+/config/routes.rb
 /config/database.yml
 /config/secrets.yml
+/config/master.key
 /config/credentials.yml.enc
-/public/
+/config/storage.yml
+/config/cable.yml
+/config/puma.rb
+/config/environments/production.rb
+/config/initializers/
+# db / log
 /db/schema.rb
 /db/seeds.rb
 /log/
 /log/production.log
-/.git/config
+# route hệ thống
+/rails/info
 /rails/info/properties
+/rails/info/routes
+/rails/mailers
+/rails/conductor/action_mailbox/inbound_emails
+/rails/active_storage/
+/rails/active_storage/blobs/
+/cable
+/up
+/404.html
+/422.html
+/500.html
+/robots.txt
+# asset
+/public/
+/assets/
+/packs/
+/packs-test/
+# auth (Devise) / engine
+/users/sign_in
+/users/sign_up
+/users/password/new
+/login
+/logout
+/admin
 /sidekiq
+/sidekiq/queues
+/sidekiq/busy
 /resque
+/delayed_job
+/letter_opener
+# api
 /api/
 /api/v1/
+/graphql
+/graphiql

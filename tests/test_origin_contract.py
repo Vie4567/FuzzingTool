@@ -1,8 +1,6 @@
 """B1 public contracts and policy validation; no network/model calls."""
 from copy import deepcopy
 import json
-from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -169,20 +167,3 @@ class OriginContractTests(unittest.TestCase):
         self.assertEqual(cfg["multi_origin"]["approved_origins"], [A, B])
         with self.assertRaises(InputValidationError):
             validate_pipeline_input(A, {"multi_origin": {"approved_origins": [B]}})
-
-    def test_coordinator_explicit_multi_origin_fails_closed_before_agents_or_llm(self):
-        from src.coordinator import graph
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.object(graph, "_get_decision_engine") as model, \
-                patch.object(graph, "TechReconAgent") as agent:
-            result = graph.run_pipeline(A, {"multi_origin": config_for(), "output_dir": directory,
-                                            "fuzzing_options": {"engine": "python_http"}})
-            model.assert_not_called()
-            agent.assert_not_called()
-            self.assertEqual(result["pipeline_status"], "failed")
-            self.assertEqual(result["stop_reason"], "multi_origin_execution_not_enabled_b1")
-            self.assertEqual(result["approved_origins"], [A, B])
-            self.assertEqual(result["telemetry"]["http"]["known_requests"], 0)
-            self.assertEqual(result["llm_call_count"], 0)
-            saved = json.loads(Path(result["artifacts"]["result"]).read_text(encoding="utf-8"))
-            self.assertEqual(saved["origin_contexts"], result["origin_contexts"])

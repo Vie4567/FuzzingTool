@@ -1,26 +1,12 @@
 """
-Coordinator v2.0 — LLM-Driven Orchestration module.
+Coordinator shared infrastructure.
 
-Export chính:
-    - build_coordinator_graph: Xây dựng LangGraph State Machine
-    - run_pipeline: Entry point chạy toàn bộ pipeline
+Only the shared primitives remain: runtime budget/stop control, input
+validation, telemetry, LLM-call logging and the agent logger. The V1
+LangGraph pipeline (graph/decision_engine/prompts/state/supervisor) and the
+multi-origin runner (origin_local/recovery/report/export) were removed; the
+V2 engine (src/sentinel, src/discovery) depends only on the modules here.
 """
-
-def __getattr__(name):
-    if name == "run_pipeline_supervised":
-        from .supervisor import run_pipeline_supervised
-        return run_pipeline_supervised
-    # Agents import coordinator logging while their own modules are loading.
-    # Loading graph here eagerly would import those partially initialized agents
-    # and could permanently replace the public entry points with None.
-    if name in {"build_coordinator_graph", "run_pipeline"}:
-        from . import graph
-
-        # Preserve the original ImportError if a runtime dependency is missing
-        # or Windows blocks a native extension; never silently return None.
-        return getattr(graph, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
 from .logger import (
     log_agent_start,
     log_agent_progress,
@@ -33,9 +19,6 @@ from .logger import (
 )
 
 __all__ = [
-    "build_coordinator_graph",
-    "run_pipeline",
-    "run_pipeline_supervised",
     "log_agent_start",
     "log_agent_progress",
     "log_agent_success",

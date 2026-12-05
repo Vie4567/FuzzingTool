@@ -1,20 +1,43 @@
-# Strapi headless CMS — admin, content API, upload
+# Strapi (headless CMS) — admin panel, content API, auth, upload, GraphQL.
 /admin
 /admin/init
+/admin/login
+/admin/register-admin
 /admin/auth/login
+/admin/project-type
+/admin/information
+/admin/plugins
+/admin/users/me
 /admin/users-permissions/roles
-/api/
+# content management (nội bộ)
 /content-manager/
+/content-manager/collection-types/
+/content-manager/single-types/
 /content-type-builder/
 /content-type-builder/content-types
+/content-type-builder/components
+# REST content API
+/api/
+/api/users
+/api/users/me
+/api/auth/local
+/api/auth/local/register
+/api/upload
+/api/upload/files
 /users-permissions/
+/i18n/locales
+# khác
 /upload/
 /upload/files
+/email/
+/graphql
 /documentation/
 /documentation/v1.0.0
-/graphql
 /_health
 /.env
 /config/
 /extensions/
 /exports/
+/uploads/
+/favicon.png
+/robots.txt

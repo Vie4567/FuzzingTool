@@ -1,14 +1,54 @@
+# Symfony (PHP) — front controller, profiler, config, bundle, API Platform.
 /.env
 /.env.local
 /.env.prod
-/public/
-/var/log/
-/config/
+/.env.dev
+/.env.test
 /composer.json
 /composer.lock
-/bin/console
-/_profiler/
-/_wdt/
-/api/
-/api/docs.json
+/symfony.lock
 /.git/config
+# front controller
+/public/
+/public/index.php
+/public/build/
+/app.php
+/app_dev.php
+/config.php
+# profiler / debug (dev)
+/_profiler/
+/_profiler/latest
+/_profiler/open
+/_profiler/phpinfo
+/_wdt/
+/_error/
+/_fragment
+# cấu hình & cây thư mục
+/config/
+/config/services.yaml
+/config/routes.yaml
+/config/bundles.php
+/config/packages/
+/bin/console
+/var/
+/var/log/
+/var/cache/
+/var/cache/prod/
+/var/cache/dev/
+/var/sessions/
+/bundles/
+/templates/
+/translations/
+/migrations/
+/src/
+# API Platform / auth
+/api
+/api/docs
+/api/docs.json
+/api/docs.jsonld
+/api/contexts/
+/api/graphql
+/login
+/logout
+/admin
+/health

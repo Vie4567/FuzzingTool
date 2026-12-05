@@ -1,9 +1,44 @@
+# Grafana — auth, API quản trị, datasource proxy, dashboard, snapshot.
+/
 /login
+/logout
+/signup
+/admin/
+/admin/users
+/admin/settings
+/admin/stats
+# API health / settings
 /api/health
+/api/frontend/settings
 /api/org
+/api/orgs
+/api/user
+/api/user/orgs
 /api/users
-/api/dashboards/home
-/api/search
-/api/datasources
 /api/admin/settings
 /api/admin/users
+# datasource (SSRF/proxy)
+/api/datasources
+/api/datasources/id/
+/api/datasources/proxy/
+# dashboard / alert / snapshot
+/api/search
+/api/dashboards/home
+/api/dashboards/db
+/api/dashboards/uid/
+/api/folders
+/api/annotations
+/api/alerts
+/api/alertmanager/
+/api/ruler/
+/api/snapshots
+/api/plugins
+# UI route
+/d/
+/dashboard/
+/explore
+/public/
+/public/build/
+/metrics
+/grafana/
+/robots.txt

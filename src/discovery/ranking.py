@@ -67,6 +67,12 @@ class Ranker:
             evidence = 0.5
         else:
             evidence = 0.0
+        # Fingerprint khung đã xác nhận là bằng chứng GIÁN TIẾP rằng path đặc trưng của khung tồn tại:
+        # nâng evidence của ứng viên từ wordlist-theo-tech (origin="tech_list") lên mức auxiliary (0.5),
+        # ngang robots/sitemap. w2·0.5 = 0.5 vừa đủ bù bất lợi tần suất tối đa (w4·ΔF ≤ 0.5), nên path
+        # Magento/Laravel… không bị path generic tần-suất-cao (/admin,/login,/api) chiếm hết suất fuzz.
+        if evidence < 0.5 and getattr(candidate, "origin", None) == "tech_list":
+            evidence = 0.5
         prior = min(self.k(w) for w in words)
         freq = sum(math.log1p(token_frequency(w)) for w in words) / (len(words) * self._fmax or 1)
         p_llm = candidate.llm_score if (self.use_llm and candidate.llm_score is not None) else 0.0

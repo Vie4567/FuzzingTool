@@ -1,9 +1,44 @@
+# GitLab — auth, health/metrics, API v4, GraphQL, OAuth/OIDC, admin.
+/
 /users/sign_in
+/users/sign_up
+/users/password/new
+/explore
+/public
+/help
+/search
+/dashboard
+# health / metrics
 /-/health
 /-/liveness
-/api/v4/
-/api/v4/projects
-/api/v4/users
-/api/v4/groups
+/-/readiness
+/-/metrics
+/-/security/
+# profile / admin
+/-/profile
+/-/user_settings/
 /-/graphql
-/-/admin
+/admin
+/admin/users
+/admin/runners
+# API v4
+/api/v4/
+/api/v4/version
+/api/v4/metadata
+/api/v4/user
+/api/v4/users
+/api/v4/projects
+/api/v4/projects?simple=true
+/api/v4/groups
+/api/v4/namespaces
+/api/v4/runners
+/api/graphql
+# OAuth / OIDC
+/oauth/token
+/oauth/authorize
+/.well-known/openid-configuration
+# asset
+/assets/
+/uploads/
+/robots.txt
+/sitemap.xml

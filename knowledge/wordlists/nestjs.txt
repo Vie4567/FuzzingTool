@@ -1,15 +1,42 @@
+# NestJS (Node/TypeScript) — swagger, auth, health, queue, static.
 /.env
+/.env.production
 /package.json
+/nest-cli.json
+/tsconfig.json
 /.git/config
+# API & docs
 /api
-/api/swagger
+/api/v1
+/api/docs
+/api/docs-json
+/docs
+/docs-json
 /swagger
-/dist/
-/src/
+/swagger-ui
+/swagger-ui.html
 /graphql
 /graphiql
-/metrics
+# auth
+/auth/login
+/auth/register
+/auth/profile
+/users
+/users/me
+/admin
+# vận hành
 /health
 /health/liveness
 /health/readiness
+/health/db
+/metrics
+/metrics/prometheus
+/queues
+/bull-board
+# static / build
+/dist/
+/src/
+/public/
+/static/
+/uploads/
 /favicon.ico

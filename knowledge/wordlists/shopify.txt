@@ -1,20 +1,45 @@
-# Shopify storefront — endpoint & JSON công khai
+# Shopify storefront — endpoint JSON công khai, cart/checkout AJAX, account.
 /admin
 /admin/api
 /account
 /account/login
+/account/register
+/account/addresses
+/account/orders
+# cart / checkout AJAX
 /cart
 /cart.json
-/products.json
-/collections.json
-/collections/all
-/pages.json
-/blogs.json
+/cart/add.js
+/cart/change.js
+/cart/update.js
+/checkout
 /checkouts/
 /password
+# catalog JSON
+/products.json
+/products
+/collections.json
+/collections
+/collections/all
+/collections/all.json
+/pages.json
+/pages
+/blogs.json
+/blogs
+/recommendations/products.json
+/search
+/search/suggest.json
+/meta.json
+# app proxy / services
+/apps/
+/apps/proxy
+/tools/
+/services/
+/.well-known/shopify/monorail
+/.well-known/
+# asset / infra
+/cdn/shop/
 /sitemap.xml
 /sitemap_products_1.xml
-/apps/
-/.well-known/shopify/monorail
 /robots.txt
-/cdn/shop/
+/humans.txt

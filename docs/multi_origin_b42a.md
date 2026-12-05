@@ -1,3 +1,5 @@
+> ⚠️ **LỊCH SỬ— CODE ĐÃ GỠ.** Pipeline LangGraph V1 và runner multi-origin (B1–B6) đã bị gỡ khỏi `src/coordinator/` (giờ chỉ còn hạ tầng dùng chung). Tài liệu này giữ lại làm **lịch sử thiết kế**; các module/đường dẫn mô tả bên dưới không còn trong mã nguồn. Engine hiện tại là V2 (`src/sentinel`, `src/discovery`, `src/engine`) — xem `CLAUDE.md`.
+
 # B4.2A — Parameter Probe Recovery (Agent 4 + B3.2B journal)
 
 Trạng thái: **thiết kế đã duyệt (D1–D7 có điều chỉnh); phần implementation và nghiệm thu

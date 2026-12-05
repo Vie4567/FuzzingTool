@@ -1,22 +1,44 @@
-# Apache Tomcat — manager, ví dụ, path mặc định
+# Apache Tomcat — manager/host-manager, ví dụ mặc định, WEB-INF, path khai thác.
 /manager/
 /manager/html
 /manager/status
 /manager/text
 /manager/text/list
+/manager/text/serverinfo
+/manager/text/sessions
+/manager/text/deploy
+/manager/html/upload
 /manager/jmxproxy
+/manager/VERSION
 /host-manager/
 /host-manager/html
+/host-manager/text
+/host-manager/text/list
+/host-manager/html/add
+# ví dụ mặc định
 /examples/
 /examples/servlets/
+/examples/servlets/servlet/SessionExample
 /examples/jsp/
 /examples/jsp/snp/snoop.jsp
-/examples/servlets/servlet/SessionExample
+/examples/websocket/
 /docs/
 /sample/
 /webdav/
+# WEB-INF / META-INF (lộ cấu hình)
+/WEB-INF/
+/WEB-INF/web.xml
+/META-INF/
+/META-INF/context.xml
+# connector / module phổ biến
 /jolokia/
 /jolokia/list
+/axis2/
+/axis2/axis2-admin/
+/jkstatus
+/balancer
 /status
 /server-status
 /RELEASE-NOTES.txt
+/favicon.ico
+/robots.txt

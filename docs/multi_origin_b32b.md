@@ -1,3 +1,5 @@
+> ⚠️ **LỊCH SỬ— CODE ĐÃ GỠ.** Pipeline LangGraph V1 và runner multi-origin (B1–B6) đã bị gỡ khỏi `src/coordinator/` (giờ chỉ còn hạ tầng dùng chung). Tài liệu này giữ lại làm **lịch sử thiết kế**; các module/đường dẫn mô tả bên dưới không còn trong mã nguồn. Engine hiện tại là V2 (`src/sentinel`, `src/discovery`, `src/engine`) — xem `CLAUDE.md`.
+
 # B3.2B — Crash recovery cho chế độ multi-origin localhost
 
 B3.2B bổ sung journal bền vững và reconciliation vào `LocalOriginTest` của B3.2A.

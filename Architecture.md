@@ -2,6 +2,8 @@
 
 > Phiên bản **v1.0** (26/11/2026), thay cho bản nháp v0.1. Tài liệu thiết kế cho tiểu luận chuyên ngành.
 >
+> ⚠️ **CẬP NHẬT (đã gỡ V1).** Pipeline LangGraph coordinator V1 và runner multi-origin (B1–B6) đã bị gỡ khỏi mã nguồn; `src/coordinator/` giờ chỉ còn hạ tầng dùng chung. Engine đang chạy là **V2** (`src/sentinel`, `src/discovery`, `src/engine`) với vòng lặp thích nghi tự viết, không dùng LangGraph. Các mục mô tả coordinator/StateGraph/multi-origin bên dưới là **lịch sử thiết kế** — xem `CLAUDE.md` cho kiến trúc hiện tại.
+>
 > **Quy ước.** Mỗi nhóm chức năng là một `F-x`, gồm các task `T-x.y`. Mỗi tham số có **giá trị khởi tạo** và **cơ sở**, thuộc một trong ba loại:
 >
 > | Nhãn | Ý nghĩa |

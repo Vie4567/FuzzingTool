@@ -1,21 +1,49 @@
-# CodeIgniter — thư mục lõi, cấu hình, log
+# CodeIgniter 3 & 4 — lõi, cấu hình, log, thư mục ghi được.
 /index.php/
+/index.php
+/index.php/welcome
+/.env
+/env
+/composer.json
+/.git/config
+/spark
+# CI4
+/app/
+/app/Config/
+/app/Config/App.php
+/app/Config/Database.php
+/app/Config/Routes.php
+/app/Controllers/
+/app/Models/
+/app/Views/
+/public/
+/public/index.php
+/public/.htaccess
+/writable/
+/writable/logs/
+/writable/cache/
+/writable/session/
+/writable/uploads/
+/writable/debugbar/
+/system/
+/system/core/
+/vendor/
+# CI3 (legacy)
 /application/
 /application/config/
 /application/config/config.php
 /application/config/database.php
 /application/logs/
+/application/cache/
 /application/controllers/
 /application/views/
-/system/
-/system/core/
-/writable/
-/writable/logs/
-/writable/cache/
-/public/
-/spark
-/.env
-/composer.json
-/index.php
+/application/models/
+/application/helpers/
+/application/libraries/
+/application/third_party/
 /user_guide/
-/.git/config
+# route thường gặp
+/admin
+/login
+/dashboard
+/api/

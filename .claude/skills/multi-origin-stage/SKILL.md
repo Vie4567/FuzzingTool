@@ -5,6 +5,8 @@ description: Plans, scopes and closes out one staged step of FuzzingTool's multi
 
 # Multi-origin stage workflow
 
+> ⚠️ **OBSOLETE — DO NOT USE.** The multi-origin coordinator code (B1–B6 runner: `origin_local`, `origin_recovery`, `origin_report`, `origin_export`, and the V1 graph) was removed from the repo. There is no production gate any more. This skill is kept only for historical reference; the active engine is V2 (`src/sentinel`, `src/discovery`, `src/engine`). See `CLAUDE.md`.
+
 Multi-origin support is delivered in small stages. Each one adds a narrow capability behind a closed production gate and proves it with localhost evidence. This skill keeps a new stage inside that discipline.
 
 ## 1. Load the current state (read before deciding anything)

@@ -138,6 +138,19 @@ class RankingTests(unittest.TestCase):
         self.assertEqual(len(batch), 10)
         self.assertEqual(len({c.path for c in batch}), 10)
 
+    def test_confirmed_tech_fingerprint_lifts_framework_paths_over_generic(self):
+        ranker = Ranker(set())   # không gì grounded: generic chỉ hơn nhờ tần suất token
+        generic = Candidate("/admin", "seclists", "_generic", ("admin",))
+        tech = Candidate("/customer/account/login", "tech_list", "_tech",
+                         ("customer", "account", "login"))
+        self.assertGreater(ranker.score(tech), ranker.score(generic),
+                           "path khung (fingerprint đã xác nhận) phải vượt generic tần-suất-cao")
+        # boost CHỈ do origin=tech_list: cùng path nhưng origin seclists thì không được nâng
+        as_generic = Candidate("/customer/account/login", "seclists", "_generic",
+                               ("customer", "account", "login"))
+        self.assertGreater(ranker.score(tech), ranker.score(as_generic),
+                           "chỉ origin=tech_list mới được evidence 0.5")
+
     def test_beta_prior_update(self):
         ranker = Ranker(set())
         c = Candidate("/export", "combiner", "export", ("export",))
