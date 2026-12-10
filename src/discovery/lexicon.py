@@ -21,6 +21,15 @@ def lexicon():
     return {key: value for key, value in data.items() if not key.startswith("_")}
 
 
+@lru_cache(maxsize=1)
+def asset_segments():
+    """Segment thư mục tài nguyên tĩnh (js/css/static/assets/fonts…): dùng để LOẠI khỏi các trục
+    tổ hợp (chain × resource × action) ở build_axes, vì nhân chúng ra chỉ sinh ngõ cụt
+    (/static/login, /customer/js/export). Path tĩnh thật vẫn vào qua grounding; list curated
+    (seclists/tech/sensitive) không bị ảnh hưởng. Trả frozenset chữ thường."""
+    return frozenset(s.lower() for s in lexicon().get("asset_segments", ()))
+
+
 def _read_list(path):
     lines = []
     with open(path, encoding="utf-8", errors="replace") as handle:
@@ -47,7 +56,7 @@ TECH_WORDLIST_ALIASES = {
 
 # Server/CDN/WAF/tracker: cố ý KHÔNG có wordlist framework (không phải khung ứng dụng).
 NON_FRAMEWORK_TECH = frozenset({
-    "apache", "nginx", "iis", "gunicorn", "uvicorn", "jetty",
+    "apache", "nginx", "openresty", "iis", "gunicorn", "uvicorn", "jetty",
     "cloudflare", "cloudflare_waf", "google_analytics",
 })
 
@@ -89,6 +98,44 @@ def generic_paths(seclists_dir=None):
             if (base / relative).is_file():
                 return _read_list(base / relative)
     return list(lexicon()["generic_paths"])
+
+
+@lru_cache(maxsize=1)
+def sensitive_paths():
+    """File/thư mục nhạy cảm phổ biến (knowledge/sensitive_files.json): .env, .git, backup, log, khoá…
+
+    Trả về path tương đối (không '/' đầu), giữ thứ tự nhóm trong file, đã khử trùng lặp. Chỉ là
+    tên path để GET qua engine như mọi ứng viên khác; module này không gửi gì."""
+    data = json.loads((KNOWLEDGE / "sensitive_files.json").read_text(encoding="utf-8-sig"))
+    items = []
+    for key, group in data.items():
+        if key.startswith("_") or not isinstance(group, dict):
+            continue
+        for path in group.get("paths", []):
+            item = str(path).strip().strip("/")
+            if item:
+                items.append(item)
+    return tuple(dict.fromkeys(items))
+
+
+@lru_cache(maxsize=None)
+def fuzz_values(kind):
+    """Payload GIÁ TRỊ cho một loại slot (P2.4): knowledge/fuzz_values/<kind>.txt.
+
+    Lành tính, dùng để thay vào slot đã phân loại (IDOR/kiểu tham số), KHÔNG phải payload
+    injection. Trả tuple đã khử trùng lặp; loại không có file -> rỗng. Module này không gửi gì."""
+    if not isinstance(kind, str) or not re.fullmatch(r"[a-z0-9_]{1,32}", kind):
+        return ()
+    path = KNOWLEDGE / "fuzz_values" / f"{kind}.txt"
+    if not path.is_file():
+        return ()
+    values = []
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            item = line.rstrip("\n\r")
+            if item.strip() and not item.lstrip().startswith("#"):
+                values.append(item)
+    return tuple(dict.fromkeys(values))
 
 
 @lru_cache(maxsize=1)

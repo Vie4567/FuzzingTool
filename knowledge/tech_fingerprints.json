@@ -9,6 +9,7 @@
     "Server": {
       "apache":    ["Apache", "Apache/"],
       "nginx":     ["nginx", "nginx/"],
+      "openresty": ["openresty"],
       "iis":       ["Microsoft-IIS", "IIS/"],
       "cloudflare":["cloudflare"],
       "gunicorn":  ["gunicorn"],
@@ -74,6 +75,8 @@
     "django":                "django",
     "/__next":               "next_js",
     "/_nuxt":                "nuxt_js",
+    "/static/js/main.":      "react",
+    "<div id=\"root\"></div>": "react",
     "ng-app":                "angular",
     "/static/version":       "magento",
     "Magento_":              "magento",

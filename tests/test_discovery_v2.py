@@ -151,6 +151,25 @@ class RankingTests(unittest.TestCase):
         self.assertGreater(ranker.score(tech), ranker.score(as_generic),
                            "chỉ origin=tech_list mới được evidence 0.5")
 
+    def test_sensitive_files_are_generated_and_lifted_over_generic(self):
+        model = analyze_paths([])
+        candidates, _ = generate(model, observed_paths=[], tried=set())
+        by_path = {c.path: c for c in candidates}
+        # path CHỈ có trong sensitive_files: origin "sensitive" (được nâng điểm)
+        for path in ("/.env.production", "/.git/index", "/backup.sql.gz", "/.ssh/id_rsa"):
+            self.assertIn(path, by_path)
+            self.assertEqual(by_path[path].origin, "sensitive")
+        # path nằm trong CẢ generic_paths lẫn sensitive_files giữ origin "seclists" (ưu tiên hơn),
+        # nên vẫn vào _baseline; cả hai nguồn đều được ghi nhận (capture-recapture)
+        self.assertEqual(by_path["/.env"].origin, "seclists")
+        self.assertEqual(by_path["/.env"].sources, {"sensitive", "seclists"})
+        self.assertFalse(any(c.origin == "sensitive" for c in
+                             generate(model, observed_paths=[], tried=set(), include_generic=False)[0]))
+        ranker = Ranker(set())
+        sensitive = Candidate("/backup.sql.gz", "sensitive", "_sensitive", tuple(split_words("backup.sql.gz")))
+        generic = Candidate("/admin", "seclists", "_generic", ("admin",))
+        self.assertGreater(ranker.score(sensitive), ranker.score(generic))
+
     def test_beta_prior_update(self):
         ranker = Ranker(set())
         c = Candidate("/export", "combiner", "export", ("export",))
@@ -225,6 +244,185 @@ class ParameterTests(unittest.TestCase):
         self.assertLessEqual(prober.requests, 100)
         self.assertEqual(mutations("user_id"), ["user_id", "user-id", "userId", "UserId"])
         self.assertEqual(mutations("page"), ["page"])
+
+
+class SlotClassifyTests(unittest.TestCase):
+    def test_classifier_labels_values_and_falls_back_to_name(self):
+        from src.discovery.classify import classify_value, safe_user_regex
+        cases = {("admin@x.com", None): "email", ("123", None): "numeric_id",
+                 ("00000000-0000-0000-0000-000000000000", None): "uuid", ("2024-01-01", None): "date",
+                 ("my-post", None): "slug", ("a.pdf", None): "filename", ("https://x/y", None): "url",
+                 ("deadbeefdeadbeef", None): "hash_token", ("", "user_email"): "email",
+                 ("", "redirect_url"): "url", ("zzz", "color"): "unknown"}
+        for (value, name), expected in cases.items():
+            with self.subTest(value=value, name=name):
+                self.assertEqual(classify_value(value, name)[0], expected)
+        self.assertEqual(classify_value("x", "color"), ("unknown", 0.0))
+        # regex do LLM trả về: hợp lệ qua, ReDoS/không-khớp bị chặn
+        self.assertIsNotNone(safe_user_regex(r"[a-z]+\d+", ["ab12"]))
+        self.assertIsNone(safe_user_regex(r"(a+)+"))
+        self.assertIsNone(safe_user_regex(r"\d+", ["abc"]))
+        self.assertIsNone(safe_user_regex("x" * 500))
+
+    def test_extract_slots_from_grounding_and_fuzz_values(self):
+        from src.discovery.grounding import GroundingResult
+        from src.discovery.slots import extract_slots
+        from src.discovery.lexicon import fuzz_values
+        r = GroundingResult()
+        r.observe("/users/123", "html", "u")
+        r.observe("/orders/550e8400-e29b-41d4-a716-446655440000", "html", "u")
+        r.add_parameter("email", "html_link", "/search", "me@x.com")
+        r.add_parameter("color", "html_link", "/search", "navy")
+        slots = {(s.position, s.endpoint, s.locator): s for s in extract_slots(r)}
+        self.assertEqual(slots[("path", "/users/123", "1")].type, "numeric_id")
+        self.assertEqual(slots[("path", "/orders/550e8400-e29b-41d4-a716-446655440000", "1")].type, "uuid")
+        self.assertEqual(slots[("query", "/search", "email")].type, "email")
+        self.assertEqual(slots[("query", "/search", "color")].type, "unknown")
+        self.assertIn("1", fuzz_values("numeric_id"))
+        self.assertTrue(all("@" in v for v in fuzz_values("email")))
+        self.assertEqual(fuzz_values("../etc"), ())
+
+
+class JsApiRerootTests(unittest.TestCase):
+    """SPA để path API tương đối trong bundle (axios baseURL) -> grounding phải re-root chúng
+    ở '/' và dưới mỗi service-base quan sát được, thay vì nối nhầm vào thư mục bundle tĩnh."""
+
+    def _grounding(self):
+        from types import SimpleNamespace
+        from src.discovery.grounding import Grounding
+        target = SimpleNamespace(url="http://lab.test/", origin="http://lab.test")
+        return Grounding(engine=None, target=target)
+
+    def test_regex_captures_relative_api_literals_with_placeholders_and_unversioned(self):
+        from src.discovery.grounding import _JS_API_REL
+        body = ('x="api/v2/user/dashboard";y=`api/v2/community/posts/recent`;a="api/v2/user/videos";'
+                "z='api/v2/user/videos/<videoId>';w='/identity/api/v2/vehicle/vehicles';"
+                'l="api/auth/login";s="api/shop/orders/{orderId}";n="apis/x";q="myapi/v1/x"')
+        got = {m.group(1).split("?")[0].rstrip("/") for m in _JS_API_REL.finditer(body)}
+        self.assertIn("api/v2/user/dashboard", got)
+        self.assertIn("api/v2/community/posts/recent", got)
+        self.assertIn("api/v2/user/videos", got)                  # dạng collection đứng riêng
+        self.assertIn("api/v2/user/videos/<videoId>", got)        # placeholder giữ lại -> id-slot khi re-root
+        self.assertIn("identity/api/v2/vehicle/vehicles", got)    # literal tuyệt đối cũng gom (bỏ '/')
+        self.assertIn("api/auth/login", got)                      # API không version (workshop/auth)
+        self.assertIn("api/shop/orders/{orderId}", got)
+        self.assertNotIn("apis/x", got)
+        self.assertFalse(any(g.startswith("myapi") for g in got))  # 'api' phải là segment trọn vẹn
+
+    def test_js_service_base_constants_reroot_literals(self):
+        """Mẫu crAPI: bundle khai báo base `og="identity/",lg="community/"` cạnh bảng route tương đối,
+        không có path quan sát nào dạng /<base>/api/v -> base phải lấy từ chính bundle."""
+        g = self._grounding()
+        body = ('var u="images/";' + "x" * 3000 +   # "images/" xa literal API + là asset -> không nhận
+                ',og="identity/",ig="workshop/",lg="community/",sg={LOGIN:"api/auth/login",'
+                'DASH:"api/v2/user/dashboard",POST:"api/v2/community/posts/<postId>",'
+                'SHOP:"api/shop/products",LOGO:"api/static/logo.png"}')
+        g._javascript("http://lab.test/static/js/main.js", body)
+        self.assertEqual(list(g._js_bases), ["identity", "workshop", "community"])
+        g._expand_api_literals()
+        obs = g.result.observations
+        # literal có segment trùng tên base -> CHỈ base đó; placeholder -> "1" (id-slot)
+        self.assertIn("/community/api/v2/community/posts/1", obs)
+        self.assertNotIn("/identity/api/v2/community/posts/1", obs)
+        # literal không chỉ ra service -> thử dưới mọi base (<= 4)
+        for base in ("identity", "workshop", "community"):
+            self.assertIn(f"/{base}/api/v2/user/dashboard", obs)
+            self.assertIn(f"/{base}/api/auth/login", obs)
+            self.assertIn(f"/{base}/api/shop/products", obs)
+        rerooted = [p for p, row in obs.items() if "js_api" in row["sources"]]
+        self.assertFalse(any(p.startswith("/images/") for p in rerooted))
+        self.assertFalse(any(p.endswith(".png") for p in rerooted))   # asset không phải API
+        self.assertNotIn("/api/v2/user/dashboard", obs)                # không đoán ở root
+
+    def test_cross_assignment_capped_and_far_bases_ignored(self):
+        from src.discovery.grounding import _MAX_CROSS_BASES
+        g = self._grounding()
+        names = ["svca", "svcb", "svcc", "svcd", "svce", "svcf"]
+        body = ",".join(f'b{i}="{n}/"' for i, n in enumerate(names)) + ',r="api/v1/items"'
+        g._javascript("http://lab.test/main.js", body + "y" * 5000 + 'far="faraway/"')
+        self.assertNotIn("faraway", g._js_bases)
+        g._expand_api_literals()
+        placed = [p for p, row in g.result.observations.items()
+                  if p.endswith("/api/v1/items") and "js_api" in row["sources"]]
+        self.assertEqual(len(placed), _MAX_CROSS_BASES)
+
+    def test_relative_api_literals_rerooted_under_evidenced_service_base(self):
+        g = self._grounding()
+        # BẰNG CHỨNG cấu trúc: đã quan sát /identity/api/v2/... (như extract_javascript giải được 1 service)
+        g.result.observe("/identity/api/v2/user/videos", "javascript", "http://lab.test/")
+        g.result.observe("/identity/health", "crawl", "http://lab.test/")
+        g.result.observe("/community/about", "crawl", "http://lab.test/")      # không có /community/api/v -> không là base
+        g.result.observe("/static/js/api/v2/user/dashboard", "javascript", "http://lab.test/")  # misjoin cũ, static bị loại
+        g._api_literals = {"api/v2/user/dashboard", "api/v2/community/posts/recent",
+                           "identity/api/v2/vehicle/vehicles"}
+        g._expand_api_literals()
+        obs = g.result.observations
+        # re-root dưới base CÓ bằng chứng (identity)
+        self.assertIn("/identity/api/v2/user/dashboard", obs)
+        self.assertIn("/identity/api/v2/community/posts/recent", obs)
+        self.assertIn("/identity/api/v2/vehicle/vehicles", obs)   # literal tuyệt đối -> chuẩn hoá về tail
+        self.assertIn("js_api", obs["/identity/api/v2/user/dashboard"]["sources"])
+        # KHÔNG re-root ở root, KHÔNG dùng base không có bằng chứng (community) hay thư mục tĩnh (static)
+        self.assertNotIn("/api/v2/user/dashboard", obs)
+        self.assertNotIn("/community/api/v2/user/dashboard", obs)
+        self.assertNotIn("/static/api/v2/user/dashboard", obs)
+
+    def test_static_json_keys_not_taken_as_parameters(self):
+        g = self._grounding()
+        g._fp = {}
+        manifest = ('{"short_name":"React App","name":"Create React App Sample",'
+                    '"icons":[{"src":"x","sizes":"64x64"}],"theme_color":"#000"}')
+        g._json("http://lab.test/manifest.json", manifest)
+        self.assertEqual(g.result.parameters, {})                       # manifest = cấu hình build, bỏ
+        # JSON của một endpoint API thật thì key vẫn được nhặt làm ứng viên tham số
+        g._json("http://lab.test/api/v2/user", '{"page":1,"limit":10}')
+        self.assertIn("page", g.result.parameters)
+        # JSON nằm dưới thư mục asset tĩnh cũng bỏ
+        g._json("http://lab.test/static/config.json", '{"build":"abc"}')
+        self.assertNotIn("build", g.result.parameters)
+
+    def test_openresty_and_react_cra_fingerprints(self):
+        from src.discovery.grounding import _fingerprints
+        from src.tools.recon_observations import parse_dom
+        fp = _fingerprints()
+        self.assertEqual(fp["headers"]["Server"].get("openresty"), ["openresty"])
+        html = ('<!doctype html><html><head><title>crAPI</title>'
+                '<link rel="manifest" href="/manifest.json">'
+                '<script defer src="/static/js/main.8c78208c.js"></script></head>'
+                '<body><div id="root"></div></body></html>')
+        hints = parse_dom(html, "http://lab.test/", fp)["cms_hints"]
+        self.assertIn("react", hints)
+
+    def test_noop_without_evidence_or_literals(self):
+        # không có literal -> no-op
+        g = self._grounding()
+        g.result.observe("/identity/api/v2/user/videos", "javascript", "http://lab.test/")
+        before = set(g.result.observations)
+        g._expand_api_literals()
+        self.assertEqual(set(g.result.observations), before)
+        # có literal nhưng KHÔNG có bằng chứng /<base>/api/v -> no-op (không đụng site khác mẫu)
+        g2 = self._grounding()
+        g2.result.observe("/home", "crawl", "http://lab.test/")
+        g2._api_literals = {"api/v2/user/dashboard"}
+        g2._expand_api_literals()
+        self.assertEqual(set(g2.result.observations), {"/home"})
+
+
+class BranchPrefixTests(unittest.TestCase):
+    """Nhánh fuzz không được bắt đầu ở thư mục tài nguyên tĩnh (/static, /images): fuzz dưới đó
+    gần như luôn ngõ cụt. Fix này bổ sung cho asset-penalty vốn chỉ chặn ở tầng sinh ứng viên."""
+
+    def test_prefixes_exclude_static_asset_clusters(self):
+        from types import SimpleNamespace
+        from src.sentinel.hostrun import HostRun
+        model = analyze_paths(["/identity/api/v2/user/dashboard", "/identity/api/auth/login",
+                               "/workshop/api/shop/orders", "/community/api/v2/community/posts",
+                               "/static/js/main.js", "/static/css/app.css", "/images/logo.png"])
+        prefixes = HostRun._prefixes(SimpleNamespace(model=model))
+        self.assertNotIn("/static", prefixes)
+        self.assertNotIn("/images", prefixes)
+        self.assertTrue(any(p.startswith("/identity") for p in prefixes))
+        self.assertTrue(any(p.startswith("/workshop") or p.startswith("/community") for p in prefixes))
 
 
 class JournalAndMetricsTests(unittest.TestCase):

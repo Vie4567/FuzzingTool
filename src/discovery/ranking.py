@@ -71,7 +71,9 @@ class Ranker:
         # nâng evidence của ứng viên từ wordlist-theo-tech (origin="tech_list") lên mức auxiliary (0.5),
         # ngang robots/sitemap. w2·0.5 = 0.5 vừa đủ bù bất lợi tần suất tối đa (w4·ΔF ≤ 0.5), nên path
         # Magento/Laravel… không bị path generic tần-suất-cao (/admin,/login,/api) chiếm hết suất fuzz.
-        if evidence < 0.5 and getattr(candidate, "origin", None) == "tech_list":
+        # File nhạy cảm (origin="sensitive": .env, .git/config, backup…) cùng mức: token của chúng
+        # (env, git, sql, bak) hiếm trong wordlist nên F thấp, không nâng thì không bao giờ được thử.
+        if evidence < 0.5 and getattr(candidate, "origin", None) in ("tech_list", "sensitive"):
             evidence = 0.5
         prior = min(self.k(w) for w in words)
         freq = sum(math.log1p(token_frequency(w)) for w in words) / (len(words) * self._fmax or 1)
