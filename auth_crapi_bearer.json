@@ -1,0 +1,2 @@
+{"profiles": {"crapi": {"type": "bearer", "env": "apisec_TOKEN"}},
+ "hosts": {"crapi.apisec.ai": ["crapi"]}}

@@ -3,8 +3,10 @@
 Journal là nguồn chuẩn: `sync_run` đọc journal + report của một host rồi MERGE
 node/cạnh (idempotent, chạy lại để ghi bù). Ghi lỗi không dừng phiên.
 Đọc chỉ qua truy vấn định sẵn: prior, cooccur, lessons, similar_targets,
-decision_history. LLM không sinh Cypher; lesson chỉ được lưu khi truy vấn chứng
-minh (mẫu cố định + tham số) trả về ít nhất một dòng.
+decision_history, prefix_history. LLM không sinh Cypher; lesson chỉ được lưu khi
+truy vấn chứng minh (mẫu cố định + tham số) đạt ngưỡng giữ lại của `reflect`
+(prefix: >= RETAIN_RUNS run lành mạnh của đúng host; fragment: đủ trial gộp).
+Lesson prefix gắn host:port, không chia sẻ sang host khác cùng công nghệ.
 Hai backend cùng giao diện: file JSON (mặc định) và Neo4j.
 Theo plan, graph LƯU host và path của target: đặt file/DB ở nơi bạn kiểm soát.
 """
@@ -18,13 +20,15 @@ import uuid
 
 from src.discovery.fragments import segment_role, split_words, template
 from src.discovery.journal import read_journal
+from src.discovery import reflect
 
 LABELS = ("Run", "Target", "Host", "Tech", "BusinessDomain", "Endpoint", "Parameter", "Fragment",
           "Wordlist", "Lesson", "Plan", "Branch", "Decision")
 EDGES = ("SCANNED", "HAS_HOST", "USES_TECH", "IN_CONTEXT", "EXPOSES", "HAS_PARAM", "COMPOSED_OF", "CO_OCCURS",
          "STATS", "EVALUATED_IN", "LEARNED", "HAS_PLAN", "REVISED_TO", "HAS_BRANCH", "HAS_DECISION", "NEXT",
          "ABOUT", "TRIGGERED_BY", "PRODUCED", "DERIVED_FROM")
-LESSON_QUERIES = ("prefix_zero_hits", "fragment_hit_rate")
+LESSON_QUERIES = ("prefix_zero_hits", "prefix_productive", "fragment_hit_rate")
+PREFIX_QUERIES = ("prefix_zero_hits", "prefix_productive")
 
 
 def apex(host):
@@ -108,16 +112,12 @@ def extract(host_dir, run_id):
     for branch in report.get("branches", []):
         sent = sum(t["sent"] for t in branch["history"])
         hits = sum(t["hits"] for t in branch["history"])
-        key = node("Branch", f"branch:{run_id}:{branch['prefix']}", host=host, prefix=branch["prefix"],
+        key = node("Branch", f"branch:{run_id}:{branch['prefix']}", host=host, port=report.get("port"),
+                   prefix=branch["prefix"], run=run_id,
                    status="closed" if branch["closed"] else "open", requests=branch["spent"], tp=hits,
                    fp=sum(t["unstable"] for t in branch["history"]), closed_reason=branch["closed"])
         edge("HAS_BRANCH", run, key)
-        if sent and not hits and str(branch["closed"]).startswith("critic"):
-            text = f"prefix {branch['prefix']}: 0/{sent} candidate"
-            lesson = node("Lesson", _lesson_key("failure", text, techs), kind="failure", text=text,
-                          query="prefix_zero_hits", prefix=branch["prefix"], techs=report.get("tech", []),
-                          domain=domain)
-            edge("LEARNED", run, lesson)
+        # lesson prefix không sinh ở đây nữa: reflect.distill đề xuất, proves() kiểm rồi mới vào report
 
     previous, plans = None, []
     results = {r["payload"]["n"]: r["payload"] for r in records if r["kind"] == "decision_result"}
@@ -153,15 +153,24 @@ def extract(host_dir, run_id):
         for endpoint in produced.get(data["n"], []):
             edge("PRODUCED", decision, endpoint)
     for lesson in report.get("lessons", []):
-        key = node("Lesson", _lesson_key(lesson["kind"], lesson["text"], techs), kind=lesson["kind"],
-                   text=lesson["text"], query=lesson["query"], fragment=lesson.get("fragment"),
-                   prefix=lesson.get("prefix"), techs=report.get("tech", []), domain=domain)
-        edge("LEARNED", run, key)
+        scoped = lesson["query"] in PREFIX_QUERIES   # prefix: đặc thù host, không chia sẻ theo tech
+        key = node("Lesson", _lesson_key(lesson, report.get("tech", []), f"{host}:{report.get('port')}"
+                                         if scoped else None),
+                   kind=lesson["kind"], text=lesson["text"], query=lesson["query"], fragment=lesson.get("fragment"),
+                   prefix=lesson.get("prefix"), techs=report.get("tech", []), domain=domain,
+                   host=host if scoped else None, port=report.get("port") if scoped else None)
+        edge("LEARNED", run, key, **(lesson.get("support") or {}))
     return list(nodes.values()), list(edges.values())
 
 
-def _lesson_key(kind, text, techs):
-    return "lesson:" + hashlib.sha256(f"{kind}|{text}|{sorted(techs)}".encode()).hexdigest()[:20]
+def _lesson_key(lesson, techs, host=None):
+    """Danh tính ổn định (không theo chữ/số đếm): cùng kết luận ở run sau gộp vào một node,
+    mỗi run thêm một cạnh LEARNED = một lần ủng hộ."""
+    scope = f"host:{host}" if host else f"techs:{sorted(techs)}"
+    identity = f"{lesson['kind']}|{lesson['query']}|{lesson.get('prefix')}|{lesson.get('fragment')}|{scope}"
+    if lesson["query"] not in LESSON_QUERIES:
+        identity += "|" + lesson.get("text", "")
+    return "lesson:" + hashlib.sha256(identity.encode()).hexdigest()[:20]
 
 
 def _pmi_rank(pairs, singles, total, fragment, k):
@@ -219,10 +228,37 @@ class FileGraph:
         total = len({e for values in seen.values() for e in values})
         return _pmi_rank(pairs, {f: len(v) for f, v in seen.items()}, total, key, k)
 
-    def lessons(self, techs=(), domain=None, kind="success", limit=5):
-        rows = [p for label, _key, p in self.nodes.values() if label == "Lesson" and p.get("kind") == kind
-                and (set(p.get("techs") or []) & set(techs) or (domain and p.get("domain") == domain))]
-        return [{"text": p["text"], "query": p.get("query")} for p in rows[-limit:]]
+    def lessons(self, techs=(), domain=None, kind="success", limit=5, host=None):
+        """Top-`limit` lesson theo mức ủng hộ (số run LEARNED), rồi run gần nhất.
+
+        Lesson prefix chỉ trả về cho đúng host (`host` = "fqdn:port"); lesson khác theo tech/domain."""
+        support = defaultdict(set)
+        for edge in self._of("LEARNED"):
+            support[edge[2]].add(edge[1])
+        rows = []
+        for label, key, p in self.nodes.values():
+            if label != "Lesson" or p.get("kind") != kind:
+                continue
+            if p.get("query") in PREFIX_QUERIES and p.get("host") is not None:
+                if host != f"{p['host']}:{p.get('port')}":
+                    continue
+            elif not (set(p.get("techs") or []) & set(techs) or (domain and p.get("domain") == domain)):
+                continue
+            rows.append((len(support[key]), max(support[key], default=""), key, p))
+        rows.sort(key=lambda r: r[2])
+        rows.sort(key=lambda r: (r[0], r[1]), reverse=True)   # ủng hộ nhiều nhất, rồi run gần nhất
+        return [{"text": p["text"], "query": p.get("query"), "support": n} for n, _r, _k, p in rows[:limit]]
+
+    def prefix_history(self, host, port):
+        """{prefix template: [(run_id, requests, tp, run_lành_mạnh)]} của đúng host:port."""
+        out = defaultdict(list)
+        for label, _key, p in self.nodes.values():
+            if label != "Branch" or p.get("host") != host or p.get("port") != port or not p.get("run"):
+                continue
+            run = self.nodes.get(f"run:{p['run']}")
+            ok = run is not None and reflect.healthy(run[2].get("stop_reason"))
+            out[reflect._prefix(p.get("prefix"))].append((p["run"], p.get("requests") or 0, p.get("tp") or 0, ok))
+        return dict(out)
 
     def similar_targets(self, techs=(), domain=None, limit=30):
         owners = {f"tech:{t}" for t in techs} | ({f"domain:{domain.lower()}"} if domain else set())
@@ -238,14 +274,26 @@ class FileGraph:
                 if e[2].startswith("branch:") and e[2].endswith(":" + branch_prefix) and e[1] in self.nodes]
         return sorted(rows, key=lambda p: p.get("ts", ""))[-limit:]
 
-    def proves(self, lesson):
-        """Số dòng truy vấn chứng minh trả về."""
-        if lesson.get("query") == "prefix_zero_hits":
-            return sum(1 for label, _k, p in self.nodes.values() if label == "Branch"
-                       and p.get("prefix") == lesson.get("prefix") and p.get("tp") == 0 and p.get("requests"))
-        if lesson.get("query") == "fragment_hit_rate":
+    def proves(self, lesson, host=None, port=None):
+        """Số dòng bằng chứng; 0 nếu chưa đạt ngưỡng giữ lại.
+
+        prefix_*: số run LÀNH MẠNH của đúng host:port có nhánh >= MIN_TRIALS request và kết
+        quả khớp (0 hit / >= SUCCESS_HITS), phải >= RETAIN_RUNS. fragment_hit_rate: số run
+        có hit, với tổng trial gộp >= FRAGMENT_MIN_TRIALS."""
+        query = lesson.get("query")
+        if query in PREFIX_QUERIES:
+            if host is None:
+                return 0
+            rows = self.prefix_history(host, port).get(reflect._prefix(lesson.get("prefix")), [])
+            good = {r[0] for r in rows if r[3] and r[1] >= reflect.MIN_TRIALS
+                    and (r[2] == 0 if query == "prefix_zero_hits" else r[2] >= reflect.SUCCESS_HITS)}
+            return len(good) if len(good) >= reflect.RETAIN_RUNS else 0
+        if query == "fragment_hit_rate":
             key = f"frag:{lesson.get('fragment')}"
-            return sum(1 for e in self._of("STATS") if e[1] == key and e[4]["hits"] > 0)
+            runs = {(e[3], e[4]["hits"], e[4]["trials"]) for e in self._of("STATS") if e[1] == key}
+            trials = sum(t for _r, _h, t in runs)
+            hit_runs = {r for r, h, _t in runs if h > 0}
+            return len(hit_runs) if trials >= reflect.FRAGMENT_MIN_TRIALS else 0
         return 0
 
 
@@ -313,11 +361,27 @@ class Neo4jGraph:
             "ORDER BY pmi DESC, fragment LIMIT $k", key=f"frag:{fragment}", k=k)
         return [{"fragment": r["fragment"], "pmi": round(r["pmi"], 4)} for r in rows]
 
-    def lessons(self, techs=(), domain=None, kind="success", limit=5):
-        return self._run("MATCH (:SnRun)-[:LEARNED]->(l:SnLesson {kind: $kind}) "
-                         "WHERE any(t IN l.techs WHERE t IN $techs) OR l.domain = $domain "
-                         "RETURN DISTINCT l.text AS text, l.query AS query LIMIT $limit",
-                         kind=kind, techs=list(techs), domain=domain, limit=limit)
+    def lessons(self, techs=(), domain=None, kind="success", limit=5, host=None):
+        return self._run("MATCH (r:SnRun)-[:LEARNED]->(l:SnLesson {kind: $kind}) "
+                         "WHERE CASE WHEN l.query IN $prefix_queries AND l.host IS NOT NULL "
+                         "THEN l.host + ':' + toString(l.port) = $host "
+                         "ELSE any(t IN l.techs WHERE t IN $techs) OR l.domain = $domain END "
+                         "WITH l, count(DISTINCT r) AS support, max(r.key) AS latest "
+                         "RETURN l.text AS text, l.query AS query, support "
+                         "ORDER BY support DESC, latest DESC, l.key LIMIT $limit",
+                         kind=kind, techs=list(techs), domain=domain, limit=limit, host=host,
+                         prefix_queries=list(PREFIX_QUERIES))
+
+    def prefix_history(self, host, port):
+        rows = self._run("MATCH (b:SnBranch {host: $host, port: $port}) WHERE b.run IS NOT NULL "
+                         "OPTIONAL MATCH (r:SnRun {key: 'run:' + b.run}) "
+                         "RETURN b.prefix AS prefix, b.run AS run, b.requests AS requests, b.tp AS tp, "
+                         "r IS NOT NULL AS known, r.stop_reason AS stop_reason", host=host, port=port)
+        out = defaultdict(list)
+        for r in rows:
+            out[reflect._prefix(r["prefix"])].append((r["run"], r["requests"] or 0, r["tp"] or 0,
+                                                     r["known"] and reflect.healthy(r["stop_reason"])))
+        return dict(out)
 
     def similar_targets(self, techs=(), domain=None, limit=30):
         return self._run("MATCH (h:SnHost)-[:USES_TECH|IN_CONTEXT]->(o) WHERE o.key IN $owners "
@@ -331,13 +395,21 @@ class Neo4jGraph:
                          prefix=branch_prefix, limit=limit)
         return [r["d"] for r in reversed(rows)]
 
-    def proves(self, lesson):
-        if lesson.get("query") == "prefix_zero_hits":
-            return self._run("MATCH (b:SnBranch {prefix: $prefix, tp: 0}) WHERE b.requests > 0 "
-                             "RETURN count(b) AS n", prefix=lesson.get("prefix"))[0]["n"]
-        if lesson.get("query") == "fragment_hit_rate":
-            return self._run("MATCH (:SnFragment {key: $key})-[s:STATS]->() WHERE s.hits > 0 "
-                             "RETURN count(s) AS n", key=f"frag:{lesson.get('fragment')}")[0]["n"]
+    def proves(self, lesson, host=None, port=None):
+        query = lesson.get("query")
+        if query in PREFIX_QUERIES:
+            if host is None:
+                return 0
+            rows = self.prefix_history(host, port).get(reflect._prefix(lesson.get("prefix")), [])
+            good = {r[0] for r in rows if r[3] and r[1] >= reflect.MIN_TRIALS
+                    and (r[2] == 0 if query == "prefix_zero_hits" else r[2] >= reflect.SUCCESS_HITS)}
+            return len(good) if len(good) >= reflect.RETAIN_RUNS else 0
+        if query == "fragment_hit_rate":
+            row = self._run("MATCH (:SnFragment {key: $key})-[s:STATS]->() "
+                            "WITH s.tag AS run, max(s.hits) AS h, max(s.trials) AS t "
+                            "RETURN sum(t) AS trials, count(CASE WHEN h > 0 THEN 1 END) AS hit_runs",
+                            key=f"frag:{lesson.get('fragment')}")[0]
+            return row["hit_runs"] if (row["trials"] or 0) >= reflect.FRAGMENT_MIN_TRIALS else 0
         return 0
 
 

@@ -19,6 +19,61 @@ from src.coordinator.llm_logging import invoke_logged
 ROOT = Path(__file__).resolve().parents[2]
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.S)
 BREAKER_ERRORS, BREAKER_SECONDS = 3, 60.0   # [CS] T-12.6
+STATE_CHARS = 12000                          # [CS] trần ký tự của state trong một prompt
+SHED_FIRST = ("knowledge",)                  # tri thức chéo-run: cắt trước trạng thái task
+
+
+def _dump(value):
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _largest_list(value):
+    """(độ dài JSON, container, key) của list dài nhất (>1 phần tử) trong value, hoặc None."""
+    best = None
+    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+    for key, child in items:
+        if isinstance(child, list) and len(child) > 1:
+            size = len(_dump(child))
+            if best is None or size > best[0]:
+                best = (size, value, key)
+        if isinstance(child, (dict, list)):
+            inner = _largest_list(child)
+            if inner and (best is None or inner[0] > best[0]):
+                best = inner
+    return best
+
+
+def fit_state(state, limit=STATE_CHARS):
+    """JSON hợp lệ của state, dài <= limit.
+
+    Không bao giờ cắt giữa chuỗi JSON (cắt mù làm LLM nhận dữ liệu hỏng). Thứ tự bỏ:
+    (1) list trong `knowledge` (lesson/prior chéo-run) giảm nửa rồi bỏ hẳn khóa đó;
+    (2) list dài nhất còn lại giảm nửa (giữ phần đầu: các state đã xếp quan trọng trước).
+    Khóa bị cắt được ghi vào `_truncated` để LLM biết dữ liệu không đủ."""
+    text = _dump(state)
+    if len(text) <= limit or not isinstance(state, dict):
+        return text if len(text) <= limit else _dump({"_truncated": ["state"]})
+    state = json.loads(text)   # bản sao sâu, đã chuẩn hóa kiểu (default=str)
+    cut = []
+    for key in SHED_FIRST:
+        while key in state and len(_dump(state)) > limit:
+            found = _largest_list(state[key]) if isinstance(state[key], (dict, list)) else None
+            if found is None:
+                del state[key]
+            else:
+                _size, container, slot = found
+                container[slot] = container[slot][:len(container[slot]) // 2]
+            if key not in cut:
+                cut.append(key)
+    while len(_dump(dict(state, _truncated=cut))) > limit:
+        found = _largest_list(state)
+        if found is None:
+            return _dump({"_truncated": ["state"]})
+        _size, container, slot = found
+        container[slot] = container[slot][:len(container[slot]) // 2]
+        if "lists" not in cut:
+            cut.append("lists")
+    return _dump(dict(state, _truncated=cut) if cut else state)
 
 _SYSTEM = ("You are the {role} of a read-only web endpoint discovery tool. Choose ONE tool and answer with one "
            "JSON object only: {{\"action\": tool, \"args\": {{...}}, \"why\": text quoting a number from the "
@@ -73,7 +128,7 @@ class Brain:
             return None
         marker = secrets.token_hex(8)
         prompt = ("TOOLS: " + json.dumps(tools, ensure_ascii=False) + f"\n<data id=\"{marker}\">\n"
-                  + json.dumps(state, ensure_ascii=False, default=str)[:12000] + "\n</data>")
+                  + fit_state(state) + "\n</data>")
         self.log.debug("llm", "request", call=number, role=role, operation=operation, prompt=prompt)
         started = self._clock()
         try:

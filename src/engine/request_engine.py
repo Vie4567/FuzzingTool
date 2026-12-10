@@ -87,6 +87,7 @@ class _Host:
         self.cooldown_until = None
         self.cooldown_streak = 0
         self.cooldowns = 0
+        self.timeout_cap = None   # trần timeout do planner chọn (<= giới hạn người điều hành)
         self.slot_lock = threading.Lock()
 
 
@@ -229,6 +230,8 @@ class RequestEngine:
             with self._lock:
                 state.aimd.commit(self._clock())
                 timeout = state.timeout.value
+                if state.timeout_cap is not None:
+                    timeout = min(timeout, state.timeout_cap)
         return transport.fetch_result(url, timeout=timeout, method=method)
 
     # -- public API ----------------------------------------------------------------------
@@ -239,6 +242,38 @@ class RequestEngine:
             raise ValueError("expected_status must be an HTTP status code")
         state = self._host(host)
         state.sentinel, state.sentinel_latency = (url, expected_status), latency
+
+    def tune(self, host, *, rate=None, timeout=None):
+        """Tinh chỉnh trần rps và timeout của một host, luôn trong giới hạn lúc khởi tạo
+        (min của AIMD max_rps, rate_ceiling được cấp phép và rate của runtime). Trả về giá trị
+        thật sự áp dụng. Timeout ở đây chỉ hạ được; `cap_http_timeout` vẫn là trần cuối."""
+        with self._lock:
+            state = self._host_locked(host)
+            applied = {}
+            if rate is not None:
+                applied["rate"] = state.aimd.retune(rate)
+            if timeout is not None:
+                state.timeout_cap = max(1.0, float(timeout))
+                applied["timeout"] = state.timeout_cap
+            self._emit("tuned", host=host, **applied)
+            return applied
+
+    def pause(self, host, seconds):
+        """Tạm ngưng gửi tới host trong `seconds` giây, dùng chung cơ chế cooldown (mọi fetch
+        chờ hết, và chờ vượt deadline thì host bỏ cuộc). Không rút ngắn cooldown đang có."""
+        with self._lock:
+            state = self._host_locked(host)
+            until = self._clock() + max(0.0, float(seconds))
+            if state.cooldown_until is None or until > state.cooldown_until:
+                state.cooldown_until = until
+            remaining = round(self._cooldown_remaining(state), 3)
+            self._emit("paused", host=host, seconds=remaining)
+            return remaining
+
+    def rate_limit(self, host):
+        """Trần rps cứng của host (không planner nào vượt được)."""
+        with self._lock:
+            return self._host_locked(host).aimd.limit
 
     def host_state(self, host):
         state = self._hosts.get(host)
@@ -398,6 +433,7 @@ class RequestEngine:
 
     def _snapshot(self):
         return {host: {"state": s.state, "stop_reason": s.stop_reason, "rps": s.aimd.rps,
+                       "rate_ceiling": s.aimd.ceiling, "rate_limit": s.aimd.limit, "timeout_cap": s.timeout_cap,
                        "timeout_seconds": s.timeout.value, "breaker": s.breaker.state,
                        "open_streak": s.breaker.open_streak, "requests": s.requests,
                        "cooldowns": s.cooldowns, "sprt_llr": round(s.sprt.llr, 3)}

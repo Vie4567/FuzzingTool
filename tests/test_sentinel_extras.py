@@ -239,6 +239,22 @@ class UnitTests(unittest.TestCase):
         real, _ = gen(analyze_paths(["/a/a/b"]), observed_paths=["/a/a/b"], tried=set(), include_generic=False)
         self.assertIn("/a/a/b", {c.path for c in real})    # path thật có lặp vẫn vào qua grounding
 
+    def test_generate_skips_asset_segments_in_combinatorial_product(self):
+        # Phạt tầng sinh: segment tài nguyên tĩnh (js/css/static…) KHÔNG được nhân trong tích
+        # Cartesian (chain × resource × action). /js/export, /static/login là ngõ cụt đẻ từ việc
+        # crawl bắt được URL asset. Path asset quan sát được vẫn vào qua grounding; tổ hợp trên
+        # resource thật vẫn sinh bình thường.
+        from src.discovery.candidates import generate as gen
+        model = analyze_paths(["/js/main", "/js/vendor", "/orders/item", "/orders/thing"])
+        cands, _ = gen(model, observed_paths=["/js/main", "/orders/item"], tried=set(),
+                       include_generic=False, advisor_axes={"actions": ["list", "export"]})
+        paths = {c.path for c in cands}
+        combiner = {c.path for c in cands if c.origin in ("combiner", "llm_axis")}
+        self.assertIn("/js/main", paths)                        # path asset thật -> grounding, giữ
+        self.assertFalse(any("js" in p.split("/") for p in combiner),
+                         sorted(p for p in combiner if "js" in p))   # không nhân segment asset
+        self.assertIn("/orders/item/list", paths)               # tổ hợp trên resource thật vẫn sinh
+
     def test_critic_closes_decisively_dead_branch_in_one_turn(self):
         # Hồi quy all_branches_closed: trên site thật ngân sách chỉ đủ ~1 lượt/nhánh, nên một
         # nhánh gửi rất nhiều mà 0 reward phải đóng ngay, không chờ PATIENCE=2 lượt.
@@ -332,6 +348,40 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn("/steal", result.observations)
         self.assertTrue({"page", "total"} <= set(result.parameters))
 
+    def test_passive_feeds_observe_same_origin_and_propose_foreign(self):
+        import contextlib
+        target = parse_target_url("https://shop.example/")
+
+        def opener_for(payload):
+            @contextlib.contextmanager
+            def opener(request, timeout=None):
+                self.assertIn("shop.example", request.full_url)   # chỉ gửi tên host, không chạm target
+                yield SimpleNamespace(read=lambda n=None: payload.encode("utf-8"))
+            return opener
+
+        # URLScan: path cùng origin -> quan sát + tham số; host khác -> đề xuất
+        r = GroundingResult()
+        urlscan = json.dumps({"results": [
+            {"page": {"url": "https://shop.example/account/orders?ref=mail"}},
+            {"task": {"url": "https://cdn.other.test/a.js"}}]})
+        self.assertEqual(sources.urlscan_paths("shop.example", r, target, quiet(), opener=opener_for(urlscan)), 1)
+        self.assertIn("/account/orders", r.observations)
+        self.assertEqual(r.observations["/account/orders"]["sources"], {"urlscan"})
+        self.assertIn("ref", r.parameters)
+        self.assertIn("cdn.other.test", r.foreign_origins)
+        # OTX
+        otx = json.dumps({"url_list": [{"url": "https://shop.example/api/v1/cart"}]})
+        self.assertEqual(sources.otx_paths("shop.example", r, target, quiet(), opener=opener_for(otx)), 1)
+        self.assertIn("/api/v1/cart", r.observations)
+        # CommonCrawl: NDJSON
+        cc = '{"url": "https://shop.example/wishlist"}\n{"url": "https://shop.example/checkout"}\n'
+        self.assertEqual(sources.commoncrawl_paths("shop.example", r, target, quiet(), opener=opener_for(cc)), 2)
+        self.assertTrue({"/wishlist", "/checkout"} <= set(r.observations))
+        # Lỗi mạng: best-effort, trả 0, không ném
+        def boom(request, timeout=None):
+            raise OSError("down")
+        self.assertEqual(sources.otx_paths("shop.example", r, target, quiet(), opener=boom), 0)
+
     def test_calibration_prefers_simpler_within_one_deviation(self):
         order = ["a", "b"]
         self.assertEqual(evaluate.choose({"a": [0.50, 0.50], "b": [0.52, 0.40]}, order), "a")
@@ -410,7 +460,11 @@ class LoopbackTests(unittest.TestCase):
         candidates = Counter(json.loads(line)["payload"]["path"] for line in journal.read_text().splitlines()
                              if '"kind":"reserved"' in line and '"kind":"candidate"' in line)
         self.assertEqual([p for p, n in candidates.items() if n > 1], [])
-        self.assertEqual([x["text"] for x in report["lessons"]], ["api exposes users"])
+        texts = [x["text"] for x in report["lessons"]]
+        self.assertIn("api exposes users", texts)      # lesson LLM được truy vấn chứng minh
+        self.assertNotIn("invented", texts)            # lesson bịa (fragment không có hit) bị loại
+        # lesson số (reflect.distill) cũng có mặt, nhưng không có fragment vô nghĩa
+        self.assertFalse([x for x in report["lessons"] if (x.get("fragment") or "x").isdigit()])
         self.assertTrue(graph.prior(report["tech"], "ecommerce") or not report["tech"])
         self.assertTrue(graph.prior((), "ecommerce"))
         self.assertTrue(graph.cooccur("users"))
@@ -450,6 +504,82 @@ class LoopbackTests(unittest.TestCase):
         observed = json.loads(checkpoint.read_text())["observed"]
         self.assertIn("/api/v1/secretmap", observed)
         self.assertIn("/graphql", observed)
+
+    def test_value_fuzz_substitutes_typed_values_into_path_id_slot(self):
+        # P2.4: từ /users/1 quan sát được, value-fuzz thay id bằng bộ numeric_id (0,2,3...) và
+        # tìm ra các object khác; chỉ GET, qua _send nên không vượt scope/budget.
+        class Idor(LabHandler):
+            def _get(self):
+                path = urlsplit(self.path).path
+                if path == "/":
+                    return self.html('<h1>Home</h1><a href="/users/1">tôi</a>')
+                if path.startswith("/users/") and path[len("/users/"):].isdigit():
+                    uid = int(path[len("/users/"):])
+                    if 0 <= uid <= 4:
+                        return self.json({"id": uid, "name": "user%d" % uid, "email": "u%d@x.test" % uid})
+                    return self.html("<h1>Oops</h1><p>no user %s</p>" % path)   # soft-404
+                return super()._get()
+
+        server = self.lab(Idor)
+        directory, result, report = self.scan(server, params=Params(agents=1, max_turns=3, value_fuzz=True))
+        sent = {r["path"] for r in server.rows}
+        self.assertTrue({"/users/0", "/users/2"} <= sent, sent)      # đã thay giá trị vào id-slot
+        self.assertTrue(all(p.startswith("/") for p in sent))        # mọi request trong lab, không rời scope
+        # value-fuzz từ /users/1 (seed) tìm ra >=2 object khác qua bộ numeric_id
+        verified = set(result["verified"])
+        self.assertGreaterEqual(len(verified & {"/users/0", "/users/2", "/users/3", "/users/4"}), 2, verified)
+        self.assertLessEqual(len(server.rows), CONFIG["http_max_requests"])
+
+    def test_foreign_origins_become_host_proposals_without_being_scanned(self):
+        # P0: host khác origin thấy trong link/script/CSP/JS phải thành đề xuất host (approved=false),
+        # KHÔNG phát sinh request nào tới chúng. Vá chỗ hụt multi-origin (api.beta.cab.vn).
+        class Foreign(LabHandler):
+            def _send_html_with_csp(self, body):
+                data = body.encode()
+                with self.server.lock:
+                    self.server.rows.append({"path": urlsplit(self.path).path, "status": 200,
+                                             "host": self.headers.get("Host")})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'self'; connect-src https://ws.foreign.test")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _get(self):
+                path = urlsplit(self.path).path
+                if path == "/":
+                    return self._send_html_with_csp(
+                        '<h1>Home</h1><a href="https://api.foreign.test/v1/users">api</a>'
+                        '<script src="https://cdn.foreign.test/vendor.js"></script>'
+                        '<script src="/local.js"></script><a href="/about">about</a>')
+                if path == "/local.js":
+                    return self._send(200, 'const u = "/api/v1/users";\nfetch("https://xhr.foreign.test/data");',
+                                      "application/javascript")
+                return super()._get()
+
+        server = self.lab(Foreign)
+        directory, _result, report = self.scan(server, params=Params(agents=1, max_turns=3))
+        proposed = {h["host"]: h for h in report["host_proposals"]}
+        self.assertEqual(set(proposed),
+                         {"api.foreign.test", "cdn.foreign.test", "ws.foreign.test", "xhr.foreign.test"})
+        self.assertEqual(proposed["api.foreign.test"]["sources"], ["html_link"])
+        self.assertIn("html_script", proposed["cdn.foreign.test"]["sources"])
+        self.assertIn("js_api_origin", proposed["xhr.foreign.test"]["sources"])
+        self.assertEqual(proposed["ws.foreign.test"]["sources"], ["csp"])
+        # không request nào rời khỏi host lab: không path nào của host lạ lọt vào server lab
+        sent = {r["path"] for r in server.rows}
+        self.assertFalse(sent & {"/v1/users", "/vendor.js", "/data"})
+        self.assertIn("/local.js", sent)   # script CÙNG origin vẫn được tải
+        # hosts.json được bổ sung host đề xuất với approved=false, không tự quét
+        rows = json.loads((directory / "hosts.json").read_text(encoding="utf-8"))
+        by_host = {r["host"]: r for r in rows}
+        for host in ("api.foreign.test", "cdn.foreign.test", "ws.foreign.test", "xhr.foreign.test"):
+            self.assertIn(host, by_host)
+            self.assertFalse(by_host[host]["approved"])
+            self.assertTrue(by_host[host]["proposed"])
+        self.assertEqual(_result["status"], "done")
 
     def test_link_query_params_are_grounded_and_probed(self):
         # A+B+C đầu-cuối: một link động mang query (?variant_sku=) phải được thu làm tham số,

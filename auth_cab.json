@@ -1,0 +1,5 @@
+{"profiles": {"cab": {"type": "login", "url": "https://api.beta.cab.vn/v1/identity-service/accounts/login",
+                      "format": "json", "token_path": "accessToken",
+                      "fields": {"email": {"env": "CAB_EMAIL"}, "password": {"env": "CAB_PASS"},
+                                 "passCode": {"value": "cabcomeback"}}}},
+ "hosts": {"api.beta.cab.vn": ["cab"]}}

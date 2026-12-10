@@ -44,6 +44,7 @@ def parser():
     recon.add_argument("--wordlist")
     recon.add_argument("--ct-logs", action="store_true", help="Hỏi crt.sh (gửi tên miền cho bên thứ ba)")
     recon.add_argument("--subfinder", action="store_true")
+    recon.add_argument("--amass", action="store_true", help="Chạy amass enum -passive (nếu có trên PATH)")
     recon.add_argument("--probe", action="store_true", help="Gửi MỘT GET / tới mỗi host public tìm được")
     recon.add_argument("--seclists-dir")
 
@@ -71,6 +72,10 @@ def parser():
     scan.add_argument("--har", help="File HAR của phiên duyệt thủ công")
     scan.add_argument("--browser", action="store_true", help="Chạy JS bằng Chromium (mọi request qua engine)")
     scan.add_argument("--wayback", action="store_true", help="Hỏi web.archive.org (gửi tên host cho bên thứ ba)")
+    scan.add_argument("--passive", action="store_true",
+                      help="Nguồn URL thụ động: Wayback + URLScan + OTX + CommonCrawl (gửi tên host cho bên thứ ba)")
+    scan.add_argument("--value-fuzz", action="store_true",
+                      help="Fuzz GIÁ TRỊ vào id-slot của path (IDOR/kiểu tham số; chỉ GET, xâm nhập hơn)")
     scan.add_argument("--auth", help="File credential profile (không chứa secret)")
     scan.add_argument("--login-url", help="Endpoint đăng nhập; tự dựng profile login (kiểu Burp macro)")
     scan.add_argument("--login-field", action="append", default=[], metavar="NAME=ENVVAR",
@@ -178,7 +183,7 @@ def cmd_recon(args):
     directory = session.new_session_dir(args.output_base)
     log = DebugLog(directory / "debug.jsonl", console=args.log_level)
     hosts = recon.enumerate_hosts(args.domain, log=log, wordlist=args.wordlist, ct_logs=args.ct_logs,
-                                  subfinder=args.subfinder, seclists_dir=args.seclists_dir)
+                                  subfinder=args.subfinder, amass=args.amass, seclists_dir=args.seclists_dir)
     if args.probe:
         hosts = recon.probe_hosts(hosts, args.domain.lower().rstrip("."), log=log)
     session.write_json(directory / "hosts.json", hosts)
@@ -236,8 +241,8 @@ def cmd_scan(args):
                                              refresh_token_path=args.login_refresh_token_path)
     params = Params(rollout=args.rollout, agents=args.agents, inflight=args.inflight, max_turns=args.max_turns,
                     batch=args.batch, seclists_dir=args.seclists_dir, har=args.har, browser=args.browser,
-                    wayback=args.wayback, param_endpoints=args.param_endpoints,
-                    param_max_requests=args.param_requests)
+                    wayback=args.wayback, passive=args.passive, value_fuzz=args.value_fuzz,
+                    param_endpoints=args.param_endpoints, param_max_requests=args.param_requests)
     if args.check:
         targets = [args.target] if args.target else \
             [r["url"] for r in session.load(args.session, "hosts.json") if r.get("approved") is True]

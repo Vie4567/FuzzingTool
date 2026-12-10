@@ -1,0 +1,5 @@
+{"profiles": {"crapi": {"type": "login",
+                        "url": "http://crapi.apisec.ai/identity/api/auth/login",
+                        "format": "json", "token_path": "token",
+                        "fields": {"email": {"env": "apisec_USER"}, "password": {"env": "apisec_PASS"}}}},
+ "hosts": {"crapi.apisec.ai": ["crapi"]}}

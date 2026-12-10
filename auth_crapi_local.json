@@ -1,0 +1,18 @@
+{
+  "profiles": {
+    "crapi_local": {
+      "type": "login",
+      "url": "http://127.0.0.1:8888/identity/api/auth/login",
+      "format": "json",
+      "result": "token",
+      "token_path": "token",
+      "fields": {
+        "email": {"env": "crapi_local_USER"},
+        "password": {"env": "crapi_local_PASS"}
+      }
+    }
+  },
+  "hosts": {
+    "127.0.0.1": ["crapi_local"]
+  }
+}

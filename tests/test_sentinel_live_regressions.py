@@ -164,7 +164,9 @@ class EngineTests(unittest.TestCase):
                               phase=SimpleNamespace(get=lambda: "candidate"),
                               target=SimpleNamespace(host="127.0.0.1", port=9000),
                               waf=SimpleNamespace(observe=lambda r: signal),
-                              journal=SimpleNamespace(append=lambda k, p: self.events.append((k, p))))
+                              journal=SimpleNamespace(append=lambda k, p: self.events.append((k, p))),
+                              _gate=lambda: None,
+                              _incident=lambda k, p: self.events.append(("incident", dict(p, event=k))))
         return _Journaled(run, engine)
 
     def test_tarpit_is_dismissed_when_the_sentinel_is_healthy(self):
@@ -187,6 +189,9 @@ class EngineTests(unittest.TestCase):
                 with self.session():
                     self.journaled(engine, signal).fetch(HOST + "/p")
                 self.assertEqual(engine.host_state("127.0.0.1"), "stopped_blocked")
+                incidents = [p for k, p in self.events if k == "incident"]
+                self.assertEqual([(i["event"], i["signal"], i["path"]) for i in incidents],
+                                 [("waf", signal, "/p")])
 
 
 def page(status, body, ctype="text/html"):

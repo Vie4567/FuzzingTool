@@ -84,7 +84,7 @@ def host_directory(directory, target):
 
 def scan(directory, *, config, log, llm=None, params=None, lab=(), tls_ca_file=None, ground_truth=None,
          max_llm_calls=60, engine_params=None, resolver=resolve_host, proxies=(), max_proxy_switches=3,
-         auth_file=None, auth_profiles=None, canaries=(), graph=None, env=None):
+         auth_file=None, auth_profiles=None, canaries=(), graph=None, env=None, rng_seed=0):
     directory = Path(directory)
     approved = [r for r in load(directory, "hosts.json") if r.get("approved") is True]
     if not approved:
@@ -95,6 +95,7 @@ def scan(directory, *, config, log, llm=None, params=None, lab=(), tls_ca_file=N
     tools = ToolServers(log)
     probes = canary_probes(canaries)
     results = []
+    proposals = {}   # host khác origin do crawl phát hiện -> {sources, seen_on}
     for row in approved:
         try:
             target = parse_target_url(row["url"])
@@ -114,8 +115,12 @@ def scan(directory, *, config, log, llm=None, params=None, lab=(), tls_ca_file=N
             run = HostRun(target, grant, config, output_dir=host_directory(directory, target), log=log,
                           brain=brain, tools=tools, params=params or Params(), tls_ca_file=tls_ca_file,
                           ground_truth=ground_truth, engine_params=engine_params, router=router,
-                          profiles=profiles, canaries=probes, graph=graph)
+                          profiles=profiles, canaries=probes, graph=graph, rng_seed=rng_seed)
             report = run.run()
+            for item in report.get("host_proposals", []):
+                entry = proposals.setdefault(item["host"], {"sources": set(), "seen_on": set()})
+                entry["sources"].update(item["sources"])
+                entry["seen_on"].add(row["host"])
             results.append({"host": row["host"], "status": "done", "stop_reason": report["stop_reason"],
                             "requests": report["requests"], "verified": [f["path"] for f in report["verified"]],
                             "auth_required": [f["path"] for f in report["auth_required"]],
@@ -131,5 +136,31 @@ def scan(directory, *, config, log, llm=None, params=None, lab=(), tls_ca_file=N
             log.exception("session", "host_failed", target=row.get("host"))
             results.append({"host": row.get("host"), "status": "error",
                             "reason": f"{type(exc).__name__}: {exc}"})
+    merge_proposals(directory, proposals, log)
     write_json(directory / "summary.json", results)
     return results
+
+
+def merge_proposals(directory, proposals, log):
+    """Thêm host khác origin (do crawl phát hiện) vào hosts.json với approved=false.
+
+    Không ghi đè host đã có; người điều hành tự duyệt rồi mới `scan`. KHÔNG gửi request nào."""
+    if not proposals:
+        return
+    rows = load(directory, "hosts.json")
+    known = {r["host"] for r in rows}
+    added = 0
+    for host in sorted(proposals):
+        hostname = host.split(":", 1)[0]
+        if hostname in known or host in known:
+            continue
+        entry = proposals[host]
+        rows.append({"host": hostname, "url": f"https://{host}/", "approved": False, "proposed": True,
+                     "source": "crawl", "discovered_via": sorted(entry["sources"]),
+                     "seen_on": sorted(entry["seen_on"])})
+        known.add(hostname)
+        added += 1
+    if added:
+        write_json(Path(directory) / "hosts.json", rows)
+        log.info("session", "host_proposals", added=added,
+                 hosts=sorted(h.split(":", 1)[0] for h in proposals)[:20])

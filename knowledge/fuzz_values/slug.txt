@@ -1,0 +1,10 @@
+admin
+test
+index
+default
+home
+about
+login
+dashboard
+settings
+profile

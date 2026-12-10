@@ -6,12 +6,14 @@ Thư mục `knowledge/` chứa toàn bộ dữ liệu tĩnh mà các Agent nạp
 
 | File | Dùng bởi | Mô tả |
 |------|----------|-------|
-| [`framework_paths.json`](./framework_paths.json) | CH-5 Probe + Wordlist Layer-1 | Đường dẫn mặc định của 20+ framework & CMS |
-| [`sensitive_files.json`](./sensitive_files.json) | Wordlist Layer-4.5 | File nhạy cảm, backup, log, git leak, secrets |
-| [`waf_signatures.json`](./waf_signatures.json) | CH-1 WAF Detection | Chữ ký nhận dạng WAF/CDN từ headers, cookies, body |
-| [`js_extraction_patterns.json`](./js_extraction_patterns.json) | CH-3 JS Bundle Analysis | Regex trích xuất endpoint từ JavaScript |
-| [`tech_fingerprints.json`](./tech_fingerprints.json) | CH-1 + CH-2 | Nhận dạng tech stack từ headers, cookies, DOM |
-| [`spider_config.json`](./spider_config.json) | CH-4 Crawl Spider | Cấu hình adaptive depth, limits, exclusions |
+| [`discovery_lexicon.json`](./discovery_lexicon.json) | V2 `src/discovery/lexicon.py` | Prefix, action, modifier, generic path, tham số mồi |
+| [`wordlists/*.txt`](./wordlists) | V2 `lexicon.tech_wordlist` | Path theo framework, nạp khi fingerprint xác nhận tech (thay `framework_paths.json` đã xoá) |
+| [`sensitive_files.json`](./sensitive_files.json) | V2 `lexicon.sensitive_paths` → candidate origin `sensitive` | File nhạy cảm, backup, log, git leak, secrets |
+| [`tech_fingerprints.json`](./tech_fingerprints.json) | V2 grounding | Nhận dạng tech stack từ headers, cookies, DOM |
+| [`waf_signatures.json`](./waf_signatures.json) | V2 engine | Chữ ký nhận dạng WAF/CDN từ headers, cookies, body |
+| [`js_extraction_patterns.json`](./js_extraction_patterns.json) | V1 `tech_recon` (legacy) | Regex trích xuất endpoint từ JS; V2 dùng lexer `recon_discovery.extract_javascript` |
+| [`api_url_patterns.json`](./api_url_patterns.json) | V1 `endpoint_assembler` (legacy) | Từ vựng chung đã gộp vào `discovery_lexicon`; xoá cùng `src/agents` |
+| [`spider_config.json`](./spider_config.json) | V1 (legacy) | V2 dùng `GroundingParams` |
 
 ## Nguyên tắc sử dụng
 

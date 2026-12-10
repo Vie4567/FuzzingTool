@@ -13,6 +13,8 @@ recon (DNS, tuỳ chọn probe) -> người điều hành duyệt host (hosts.js
   -> graph (Neo4j hoặc file JSON), journal, log debug
 ```
 
+Grounding ghi nhận mọi **host khác origin** thấy trong link/script HTML, header `Content-Security-Policy`/`Access-Control-Allow-Origin`, redirect và lời gọi API trong JS (`api.beta.cab.vn`…) vào `report.host_proposals`; phiên nhiều host thêm chúng vào `hosts.json` với `approved:false` (`proposed:true`). **Không tự quét** — người điều hành duyệt rồi mới `scan`. Vá chỗ hụt crawl chỉ-same-origin của v2.
+
 ## 2. Lệnh
 
 ```powershell
@@ -45,9 +47,16 @@ recon (DNS, tuỳ chọn probe) -> người điều hành duyệt host (hosts.js
 | `--canary URL` (≥ 3 lần) | phát hiện mất mạng phía tool | tắt |
 | `--graph PATH\|neo4j`, `--no-graph` | nơi lưu knowledge graph | `knowledge_store/sentinel_graph.json` |
 | `--har FILE`, `--browser`, `--wayback` | nguồn grounding bổ sung | tắt |
+| `--passive` | nguồn URL thụ động: Wayback + URLScan + OTX + CommonCrawl (gửi tên host cho bên thứ ba) | tắt |
+| `--value-fuzz` | fuzz GIÁ TRỊ vào id-slot của path (IDOR/kiểu tham số); chỉ GET, qua engine; LLM chọn loại payload cho vị trí qua `fuzz.position`, offline dùng loại classifier gán | tắt |
+| `recon --amass` | thêm `amass enum -passive` nếu có trên PATH (song song `--subfinder`) | tắt |
 | `--check` | kiểm guard, không gửi HTTP | |
 
 Resume: chạy lại `scan --session <DIR>` cùng giới hạn. Request đã `reserved` không bao giờ gửi lại.
+
+Với `--llm`, `--rate`, `--timeout`, `--inflight`, `--agents` là **trần**: planner gọi `run.tune` (sau `plan.write` và ở mỗi lần `budget.allocate`) để chọn rate/timeout/inflight/agents hợp với tình hình; `HostRun._apply_tuning` kẹp dưới trần, `RequestEngine.tune` hạ trần AIMD (không vượt `limit` lúc khởi tạo) và timeout. AIMD/breaker/cooldown vẫn chạy bên dưới. Journal ghi `tuning` (requested/applied/limits); resume áp lại; `shadow` không áp dụng.
+
+Sự cố (WAF `waf_403_burst`/`waf_challenge`/`tarpit` từ `_Journaled`, và `engine.cooldown`/`breaker_open`/`rerouted`) được xếp hàng qua `_incident` (không gọi LLM trong callback đang giữ khoá engine). `_gate()` chạy trước và sau mỗi fetch: luồng gặp sự cố gọi `_react()` → planner `incident.respond` (tune + `pause` ≤ 300s và ≤ 1/4 thời gian còn lại + `close` nhánh); luồng khác chờ quyết định. `_gate` bỏ qua khi luồng đang giữ `_state`/`_verify` để tránh deadlock. Trần `Params.max_incidents` (mặc định 8). Tune/pause áp cho mọi engine của host, kể cả engine có auth (rate × `rate_factor`).
 
 ## 3. Debug
 
@@ -81,6 +90,8 @@ Resume: chạy lại `scan --session <DIR>` cùng giới hạn. Request đã `re
 ## 5. Credential, proxy, canary (F-9, F-10, T-8.3)
 
 - `--auth`: file JSON không chứa secret, chỉ tên profile + biến môi trường/HAR (xem docstring `src/sentinel/auth.py`). Giá trị chỉ ở trong bộ nhớ của host đó; journal/log/graph chỉ thấy tên profile.
+- Đăng nhập kiểu storefront (Magento…): profile `login` có `prefetch` (GET trang login lấy input ẩn chống CSRF như `form_key` qua field `{"hidden": "form_key"}` + cookie phiên) và `result: "cookie"` (giữ cookie phiên làm credential, thay vì đọc token JSON). Profile `auto` chỉ cần `login_page` + `user_env`/`password_env`: tool GET trang login, gửi planner bản tóm tắt form (tên + kiểu field, input ẩn có giá trị hay không; không giá trị, không cookie), planner chọn công thức qua `auth.recipe`; `Profile.set_recipe` kiểm lại theo form thật (POST đúng form action cùng host, chỉ field có trong form, đúng ô password). LLM tắt hoặc công thức bị từ chối: heuristic tất định `default_recipe`.
+- Mất phiên: request có credential bị 401 hoặc 302 về trang login → `_authed_fetch` (lẻ sau 2xx coi là do path; liên tiếp thì kiểm chéo bằng path đã 2xx) → sự cố `auth_lost`, planner chọn `incident.respond` với `auth: relogin|drop` (mặc định code: re-login nếu còn lượt). Re-login bị giới hạn bởi `max_relogins` (mặc định 3, 0..5) và `relogin_gap` (mặc định 10s) trong profile, chống khoá tài khoản. Report: `auth_sessions`, `auth_dropped`.
 - `--proxy-file`: mỗi dòng `http://[user:pass@]host:port`. Chỉ chuyển route khi engine phát hiện bị chặn (cooldown hết, SPRT, 403 bất thường, challenge, tarpit); sticky theo host; tối đa `--max-proxy-switches` (mặc định 3).
 - `--canary`: cần ≥ 3 URL mới bật phát hiện mất mạng; thiếu thì không bật (không có canary giả).
 

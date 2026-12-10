@@ -25,3 +25,8 @@ knowledge_store/
 
 # credential profile cục bộ (không commit)
 auth.json
+
+# proxy lists (may contain credentials) — never commit
+proxies.txt
+proxies_http.txt
+proxies_*.txt

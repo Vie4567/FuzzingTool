@@ -41,6 +41,7 @@ class ParameterProber:
         self.engine, self.origin = engine, origin
         self.max_requests, self.max_endpoints, self.names_per_endpoint = max_requests, max_endpoints, names_per_endpoint
         self.requests = 0
+        self.done = []   # endpoints actually attempted (a later pass with more budget skips them)
         self.coverage = {"endpoints_total": 0, "endpoints_probed": 0, "unsafe_path": 0, "unstable": 0,
                          "over_limit": 0}
 
@@ -57,6 +58,36 @@ class ParameterProber:
     def _budget(self, needed=1, limit=None):
         return self.requests + needed <= min(self.max_requests, self.max_requests if limit is None else limit)
 
+    def probe_values(self, endpoint, name, typed_values, *, value_type=None, limit=None):
+        """P2.4 (value-fuzz): bơm các GIÁ TRỊ cho MỘT tham số đã biết, bắt giá trị cho response HỢP LỆ
+        khác hẳn control ngẫu nhiên (tín hiệu object/branch khác reachable — dạng IDOR). Dùng chung
+        `_get` (qua engine: budget/scope/stop) và `_differs` (chữ ký verifier); không đường HTTP mới."""
+        if _UNSAFE_PATH.search(endpoint) or _UNSAFE_NAME.search(name):
+            return []
+        if not self._budget(4, limit):
+            return []
+        c1, c1_reflect = self._get(endpoint, name, f"sentinel_{secrets.token_hex(16)}")
+        c2, _c2r = self._get(endpoint, name, f"sentinel_{secrets.token_hex(16)}")
+        if c1 is None or c2 is None or _differs(c1, c2):
+            return []   # control không ổn định: không kết luận được
+        out, seen = [], set()
+        for value in typed_values:
+            if not self._budget(2, limit):
+                break
+            if not isinstance(value, str) or value in seen:
+                continue
+            seen.add(value)
+            sig, _reflect = self._get(endpoint, name, value)
+            if sig is None or sig.status is None or not (200 <= sig.status < 300):
+                continue
+            if not _differs(sig, c1):
+                continue   # giống control (giá trị bất kỳ): không phải object riêng
+            again, _r2 = self._get(endpoint, name, value)
+            if again is not None and _differs(again, c1) and not _differs(again, sig):
+                out.append({"endpoint": endpoint, "name": name, "value": value, "value_type": value_type,
+                            "location": "query", "status": sig.status, "verdict": "verified"})
+        return out
+
     def probe(self, endpoints, names_by_endpoint, global_names):
         """`max_endpoints` = 0 means every endpoint. The remaining budget is split evenly over the
         remaining endpoints, so the first ones can no longer starve the rest."""
@@ -69,6 +100,7 @@ class ParameterProber:
             if not self._budget(4):   # 2 control + ít nhất một tên và lần lặp
                 seen["over_limit"] += len(chosen) - index
                 break
+            self.done.append(path)
             share = (self.max_requests - self.requests) // (len(chosen) - index)
             limit = self.requests + max(4, share)
             control_name = f"__sentinel_unknown_{secrets.token_hex(16)}"

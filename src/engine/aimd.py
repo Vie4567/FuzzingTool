@@ -12,6 +12,8 @@ from dataclasses import dataclass
 import math
 import statistics
 
+RETUNE_FLOOR = 0.1   # khớp sàn `rate` của run.tune (src/sentinel/tools.py TUNE_RANGES)
+
 
 @dataclass(frozen=True)
 class AIMDParams:
@@ -38,21 +40,26 @@ class AIMDController:
         top = self.params.max_rps if ceiling is None else min(self.params.max_rps, float(ceiling))
         if top < self.params.min_rps:
             raise ValueError("Rate ceiling is below min_rps")
-        self.ceiling = top
+        self.limit = self.ceiling = top   # limit: trần cứng lúc khởi tạo; ceiling: trần đang dùng
         self.rps = min(self.params.start_rps, top)
         self.baseline_latency = None
         self._reset_window()
         self.next_start = None
         self.increases = self.decreases = 0
+        self._decreases_at_retune = 0
 
     def _reset_window(self):
         self._count = self._errors = 0
         self._latencies = []
         self._decreased_in_window = False
 
+    def _floor(self):
+        """Sàn khi lùi: min_rps, trừ khi retune đã hạ trần thấp hơn (không bao giờ đẩy rps lên)."""
+        return min(self.params.min_rps, self.ceiling)
+
     def _decrease(self):
         if not self._decreased_in_window:
-            self.rps = max(self.params.min_rps, self.rps * self.params.factor)
+            self.rps = max(self._floor(), self.rps * self.params.factor)
             self._decreased_in_window = True
             self.decreases += 1
 
@@ -86,9 +93,23 @@ class AIMDController:
             self.increases += 1
         self._reset_window()
 
+    def retune(self, rps):
+        """Đặt trần đang dùng trong [RETUNE_FLOOR, limit]; không bao giờ vượt `limit` lúc khởi tạo.
+        Được phép xuống dưới min_rps: đi chậm hơn luôn an toàn hơn cho target.
+
+        Hạ trần thì hạ rps ngay. Nâng trần chỉ kéo rps lên ngay khi chưa có lần giảm nào kể từ
+        lần retune trước; có backoff (target từng báo quá tải) thì để AIMD tự leo lại."""
+        self.ceiling = max(RETUNE_FLOOR, min(self.limit, float(rps)))
+        if self.decreases == self._decreases_at_retune:
+            self.rps = self.ceiling
+        else:
+            self.rps = min(self.rps, self.ceiling)
+        self._decreases_at_retune = self.decreases
+        return self.ceiling
+
     def halve_after_recovery(self):
         """Breaker half-open success resumes at rps/2 (§11 T-8.4)."""
-        self.rps = max(self.params.min_rps, self.rps / 2)
+        self.rps = max(self._floor(), self.rps / 2)
 
     def concurrency(self, rtt_p50):
         """Little's law L = lambda * W, bounded to [1, max_concurrency]."""

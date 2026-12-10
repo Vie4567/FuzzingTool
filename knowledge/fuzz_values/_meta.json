@@ -1,0 +1,4 @@
+{
+  "description": "Payload GIÁ TRỊ cho P2.4 fuzz.position: thay vào slot đã phân loại (IDOR/kiểu tham số). Chỉ GET, lành tính, KHÔNG phải payload injection (XSS/SQLi). Mỗi loại <=30 dòng.",
+  "usage": "src/discovery/lexicon.py fuzz_values(type)"
+}

@@ -256,7 +256,7 @@ $$\text{prio}(h) = 0.4\cdot \mathbb{1}[\text{có dấu hiệu API}] + 0.3\cdot \
 | T-2.1 | Crawl HTML (katana hoặc spider native, giới hạn độ sâu) | link, form, `name`/`id` của input/select/textarea | `katana_helper.py`, `recon_discovery.py` |
 | T-2.2 | JS bundle và source map | chuỗi giống path, `fetch(`/`axios.`, route của React/Vue/Angular, khóa object | `knowledge/js_extraction_patterns.json` |
 | T-2.3 | Trình duyệt tự động (Playwright) xuất HAR | mọi request app thực sự gửi, header, body JSON | mới, tùy chọn (§1.3) |
-| T-2.4 | Spec bị lộ: `/openapi.json`, `/swagger*`, `/v2/api-docs`, GraphQL introspection | toàn bộ path và parameter chính xác | `knowledge/framework_paths.json` |
+| T-2.4 | Spec bị lộ: `/openapi.json`, `/swagger*`, `/v2/api-docs`, GraphQL introspection | toàn bộ path và parameter chính xác | `knowledge/discovery_lexicon.json` (`spec_paths`) |
 | T-2.5 | Response JSON | khóa (kể cả lồng nhau) làm ứng viên parameter | mới |
 | T-2.6 | Nguồn phụ: `robots.txt`, `sitemap.xml`, `security.txt`, URL trên Wayback/CommonCrawl | path lịch sử, freshness thấp hơn | mới (Wayback không gửi request tới target) |
 
@@ -367,7 +367,7 @@ Ví dụ: 20 rps × 1.800 s × (1 − 0.2 − 0.07) ≈ 26.300 candidate xếp h
 Kích hoạt khi KG chưa có tri thức cho loại ứng dụng/tech này, **hoặc** grounding cho $< 20$ path (**[TN]**, lưới $\{10, 20, 50\}$):
 1. Sparse checkout `Discovery/Web-Content` và `Discovery/Web-Content/api`, cache cục bộ kèm commit hash (phục vụ Freshness).
 2. Chuẩn hóa, tách fragment (T-3.1), đếm tần suất token trên toàn bộ list → `seclists_freq(token)`.
-3. Ánh xạ list theo tech (`spring-boot.txt`, `graphql.txt`, …) với tech đã phát hiện, qua `knowledge/framework_paths.json`.
+3. Ánh xạ list theo tech (`spring-boot.txt`, `graphql.txt`, …) với tech đã phát hiện, qua `src/discovery/lexicon.py` (`TECH_WORDLIST_ALIASES` → `knowledge/wordlists/<tech>.txt`).
 4. **Chắt lọc:** chỉ giữ token có (a) tần suất thuộc top-q **[TN]**, hoặc (b) được LLM đánh giá là liên quan ngữ nghĩa với context (theo batch). Loại token trùng sau chuẩn hóa.
 
 SecLists là **prior** (đặc trưng $F$ trong F-5), không phải wordlist cuối cùng. Nó còn là **đường cơ sở** $y_{\text{base}}$ của F-7.

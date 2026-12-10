@@ -42,6 +42,7 @@ from src.discovery.lexicon import asset_segments, fuzz_values, generic_paths, le
 from src.discovery.slots import extract_slots
 from src.discovery.classify import safe_user_regex
 from src.discovery.params import ParameterProber
+from src.discovery import reflect
 from src.tools.parameter_verification import _UNSAFE_PATH
 from src.discovery.verifier import Verifier, parent_dir
 from src.engine.authorization import DispatchNotAuthorized, engine_session
@@ -160,6 +161,7 @@ class Params:
     passive: bool = False            # URLScan/OTX/CommonCrawl (gửi tên host cho bên thứ ba)
     value_fuzz: bool = False         # P2.4: fuzz GIÁ TRỊ theo vị trí (id-slot trong path); xâm nhập, opt-in
     value_fuzz_max: int = 60         # [CS] trần request cho pha value-fuzz
+    prefix_steer: bool = True        # P3: lesson prefix đã kiểm chứng dịch tỉ lệ chia budget ban đầu
 
     def __post_init__(self):
         if self.rollout not in ("act", "shadow"):
@@ -576,8 +578,9 @@ class HostRun:
         try:
             techs, domain = self._techs(), self.context.get("domain")
             self.ranker.kg_prior = self.graph.prior(techs, domain)
-            self.priors = {"lessons_success": self.graph.lessons(techs, domain, "success"),
-                           "lessons_failure": self.graph.lessons(techs, domain, "failure"),
+            host = f"{self.target.host}:{self.target.port}"
+            self.priors = {"lessons_success": self.graph.lessons(techs, domain, "success", host=host),
+                           "lessons_failure": self.graph.lessons(techs, domain, "failure", host=host),
                            "similar": self.graph.similar_targets(techs, domain)}
             self.log.info("graph", "priors", words=len(self.ranker.kg_prior),
                           lessons=len(self.priors["lessons_success"]) + len(self.priors["lessons_failure"]),
@@ -800,21 +803,26 @@ class HostRun:
         prefixes = self._prefixes()[:self.params.max_branches - 1] + ["/"]
         self.branches = [self._new_branch(p) for p in prefixes]
         share = max(0, self.affordable()) // len(self.branches)
-        default = {"action": "plan.write", "why": f"chia đều {share} request cho {len(prefixes)} nhánh",
-                   "expected": {}, "args": {"branches": [{"prefix": p, "budget": share} for p in prefixes],
-                                            "skip": []}}
+        weights = self._prefix_weights(prefixes)
+        shares = reflect.split_budget(max(0, self.affordable()), weights)
+        steered = {p: w for p, w in weights.items() if w != 1.0}
+        why = (f"chia {max(0, self.affordable())} request cho {len(prefixes)} nhánh theo lesson prefix {steered}"
+               if steered else f"chia đều {share} request cho {len(prefixes)} nhánh")
+        default = {"action": "plan.write", "why": why, "expected": {},
+                   "args": {"branches": [{"prefix": p, "budget": shares[p]} for p in prefixes], "skip": []}}
         state = {"playbook": ["grounding", "context", "plan", "fuzz endpoints", "fuzz params", "lessons"],
                  "branches": [{"prefix": p, "observed": sum(self._owner(x) == p for x in self.observed)}
                               for p in prefixes],
                  "affordable_requests": self.affordable(), "y_base": self.y_base,
                  "context": self.context, "technologies": self._techs(), "knowledge": self.priors,
+                 "prefix_steer": steered,
                  "observed_paths": self.observed[:80]}
         plan = self._decide("planner", "plan_write", ["plan.write"], state, default)
         wanted = {r["prefix"]: r["budget"] for r in plan["args"]["branches"] if r["prefix"] in prefixes}
         order = list(wanted) + [p for p in prefixes if p not in wanted]
-        total = sum(wanted.get(p, share) for p in order) or 1
+        total = sum(wanted.get(p, shares[p]) for p in order) or 1
         scale = min(1.0, max(0, self.affordable()) / total)
-        self.branches = [self._new_branch(p, int(wanted.get(p, share) * scale)) for p in order]
+        self.branches = [self._new_branch(p, int(wanted.get(p, shares[p]) * scale)) for p in order]
         # Param là pha rẻ nhất và giá trị nhất (tham số thật trên endpoint crawl được: /register,
         # /cart, bộ lọc collection...). KHÔNG cho planner LLM bỏ nó — run coolmate 20261129T002936Z
         # bỏ "params" rồi đốt ~2000 request vào nhánh path 0-hit, báo cáo mất sạch tham số.
@@ -824,6 +832,25 @@ class HostRun:
                       branches=[{k: b[k] for k in ("prefix", "budget")} for b in self.branches])
         self._tune("plan")
         self._checkpoint("plan")
+
+    def _prefix_weights(self, prefixes):
+        """P3: trọng số chia budget từ lịch sử nhánh của CHÍNH host này (reflect.prefix_weights).
+
+        Không graph / tắt steer / lỗi đọc -> chia đều. Chỉ dịch, không bao giờ về 0."""
+        weights = {p: 1.0 for p in prefixes}
+        if self.graph is None or not self.params.prefix_steer:
+            return weights
+        try:
+            weights = reflect.prefix_weights(self.graph.prefix_history(self.target.host, self.target.port),
+                                             prefixes)
+        except Exception:
+            self.log.exception("graph", "steer_read_failed")
+            return {p: 1.0 for p in prefixes}
+        steered = {p: w for p, w in weights.items() if w != 1.0}
+        if steered:
+            self.journal.append("steer", {"weights": steered})
+            self.log.info("plan", "steer", weights=steered)
+        return weights
 
     def _close(self, branch, reason):
         with self._state:
@@ -1852,7 +1879,7 @@ class HostRun:
             sync_run(self.graph, self.output)
             proven = []
             for lesson in proposed:
-                if self.graph.proves(lesson):
+                if self.graph.proves(lesson, self.target.host, self.target.port):
                     proven.append(lesson)
                 else:
                     self.log.warning("graph", "lesson_rejected", reason="query_returned_no_row", lesson=lesson)
@@ -1989,7 +2016,9 @@ class HostRun:
                   "engine": self.engine.snapshot(), "tuning": self.tuning,
                   "incidents_handled": self.incident_calls,
                   "auth_sessions": self.auth_events, "auth_dropped": self.auth_dropped,
-                  "lessons": [], "lessons_proposed": self.lessons}
+                  "lessons": [], "lessons_proposed": []}
+        # L2 tất định: chạy cả khi LLM tắt và --no-graph; lesson LLM (nếu có) chỉ bổ sung tên gọi
+        report["lessons_proposed"] = reflect.merge(self.lessons, reflect.distill(report, records))
         self._write_report(report)
         self.journal.append("session_end", {"stop_reason": self.stop_reason, "requests": self.spent(),
                                             "metrics": metrics})

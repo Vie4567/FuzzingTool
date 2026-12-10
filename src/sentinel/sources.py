@@ -10,7 +10,7 @@ Wayback gửi tên host cho web.archive.org nên chỉ chạy khi bật cờ.
 import contextvars
 import json
 import re
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 from src.coordinator.runtime import PipelineStopped
@@ -38,7 +38,8 @@ def _observe_url(result, url, source, target, method="GET"):
     result.observe(path, source, target.url, method)
     for pair in parts.query.split("&"):
         if pair:
-            result.add_parameter(pair.split("=", 1)[0], source, path)
+            name, _, raw = pair.partition("=")
+            result.add_parameter(name, source, path, unquote(raw))
 
 
 def _body(engine, url):
@@ -188,3 +189,76 @@ def wayback_paths(host, result, target, log, *, limit=500, opener=urlopen):
         result.observe(path, "wayback", target.url)
     log.info("grounding", "wayback", urls=max(0, len(rows) - 1))
     return max(0, len(rows) - 1)
+
+
+# -- Passive URL feeds (OSINT, bên thứ ba) -----------------------------------------------
+# Mỗi feed gửi TÊN HOST cho một dịch vụ ngoài và KHÔNG chạm target; chỉ chạy sau cờ --passive.
+# URL cùng origin -> path quan sát; URL khác origin -> đề xuất host (P0). Lỗi mạng: best-effort.
+_FEED_READ_CAP = 10 * 1024 ** 2
+
+
+def _passive_observe(result, target, urls, source, log):
+    seen = 0
+    for raw in urls:
+        if not isinstance(raw, str) or not raw:
+            continue
+        try:
+            parts = urlsplit(raw if "//" in raw else "//" + raw)
+        except ValueError:
+            continue
+        if _same_origin(raw, target):
+            result.observe(parts.path or "/", source, target.url)
+            for pair in parts.query.split("&"):
+                if pair:
+                    name, _, raw = pair.partition("=")
+                    result.add_parameter(name, source, parts.path or "/", unquote(raw))
+            seen += 1
+        elif parts.netloc and parts.netloc.lower() != urlsplit(target.origin).netloc.lower():
+            result.observe_foreign(parts.netloc.lower(), source, target.url)
+    log.info("grounding", source, urls=seen)
+    return seen
+
+
+def _fetch_json(url, log, event, *, opener=urlopen, timeout=30):
+    try:
+        with opener(Request(url, headers={"User-Agent": "sentinel-recon"}), timeout=timeout) as response:
+            return json.loads(response.read(_FEED_READ_CAP))
+    except Exception:
+        log.exception("grounding", event)
+        return None
+
+
+def urlscan_paths(host, result, target, log, *, limit=1000, opener=urlopen):
+    url = f"https://urlscan.io/api/v1/search/?q=domain:{quote(host)}&size={int(limit)}"
+    data = _fetch_json(url, log, "urlscan_failed", opener=opener)
+    rows = (data or {}).get("results", []) if isinstance(data, dict) else []
+    urls = [(r.get("page") or {}).get("url") or (r.get("task") or {}).get("url")
+            for r in rows if isinstance(r, dict)]
+    return _passive_observe(result, target, urls, "urlscan", log)
+
+
+def otx_paths(host, result, target, log, *, limit=500, opener=urlopen):
+    url = (f"https://otx.alienvault.com/api/v1/indicators/hostname/{quote(host)}"
+           f"/url_list?limit={int(limit)}&page=1")
+    data = _fetch_json(url, log, "otx_failed", opener=opener)
+    rows = (data or {}).get("url_list", []) if isinstance(data, dict) else []
+    urls = [r.get("url") for r in rows if isinstance(r, dict)]
+    return _passive_observe(result, target, urls, "otx", log)
+
+
+def commoncrawl_paths(host, result, target, log, *, limit=1000, index="CC-MAIN-2024-33", opener=urlopen):
+    url = (f"https://index.commoncrawl.org/{index}-index?url={quote(host)}%2F*"
+           f"&output=json&limit={int(limit)}")
+    try:
+        with opener(Request(url, headers={"User-Agent": "sentinel-recon"}), timeout=45) as response:
+            body = response.read(_FEED_READ_CAP).decode("utf-8", "replace")
+    except Exception:
+        log.exception("grounding", "commoncrawl_failed")
+        return 0
+    urls = []
+    for line in body.splitlines():
+        try:
+            urls.append(json.loads(line).get("url"))
+        except ValueError:
+            continue
+    return _passive_observe(result, target, urls, "commoncrawl", log)

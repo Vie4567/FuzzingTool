@@ -1,0 +1,16 @@
+true
+false
+all
+none
+any
+admin
+user
+guest
+active
+inactive
+enabled
+disabled
+0
+1
+yes
+no

@@ -106,7 +106,10 @@ class UnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             words = Path(tmp, "w.txt")
             words.write_text("api\ndev\nghost\n", encoding="utf-8")
-            hosts = enumerate_hosts("example.com", log=quiet(), wordlist=words, resolver=resolver)
+            # amass bật nhưng không có binary -> bỏ qua êm (FileNotFoundError nuốt trong recon),
+            # không gọi subprocess thật dù máy chạy test có cài amass
+            with patch("src.sentinel.recon.amass_names", side_effect=FileNotFoundError("no amass")):
+                hosts = enumerate_hosts("example.com", log=quiet(), wordlist=words, resolver=resolver, amass=True)
             self.assertEqual([h["host"] for h in hosts], ["api.example.com", "dev.example.com", "example.com"])
             self.assertFalse(any(h["approved"] for h in hosts))
             session.write_json(Path(tmp, "hosts.json"), hosts)

@@ -1,0 +1,5 @@
+admin@example.com
+test@example.com
+user@example.com
+root@localhost
+a@a.co

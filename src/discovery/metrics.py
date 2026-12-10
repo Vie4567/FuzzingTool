@@ -12,7 +12,7 @@ which needs a precision estimate; Q is reported only with ground truth.
 """
 
 CONTEXT_ORIGINS = {"grounding", "combiner", "llm_axis", "feedback"}
-GENERIC_ORIGINS = {"seclists", "tech_list"}
+GENERIC_ORIGINS = {"seclists", "tech_list", "sensitive"}
 
 
 def chapman(n1, n2, m):

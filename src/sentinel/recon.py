@@ -2,7 +2,7 @@
 
 Nguồn: apex; bruteforce DNS (danh sách ngắn, hoặc top 5000 SecLists nếu có và
 nguồn thụ động cho < 5 host); hoán vị từ nhãn đã thấy; crt.sh (--ct-logs, gửi
-tên miền cho bên thứ ba); subfinder nếu có trên PATH và bật --subfinder.
+tên miền cho bên thứ ba); subfinder/amass nếu có trên PATH và bật --subfinder/--amass.
 Wildcard DNS phát hiện bằng 3 tên ngẫu nhiên. `--probe` gửi đúng MỘT GET / tới
 mỗi host có địa chỉ public (qua guard), lấy status/title/tech và loại host
 redirect ra ngoài domain. Mọi host mặc định `approved: false`.
@@ -59,6 +59,15 @@ def subfinder_names(domain, timeout=180):
     return {line.strip().lower() for line in done.stdout.splitlines() if line.strip()}
 
 
+def amass_names(domain, timeout=300):
+    binary = shutil.which("amass")
+    if binary is None:
+        raise FileNotFoundError("amass is not on PATH")
+    done = subprocess.run([binary, "enum", "-passive", "-silent", "-d", domain],
+                          capture_output=True, text=True, timeout=timeout)
+    return {line.strip().lower() for line in done.stdout.splitlines() if line.strip()}
+
+
 def permutations(names, domain, limit=500):
     labels = sorted({n[: -len(domain) - 1] for n in names if n.endswith("." + domain)})
     out = []
@@ -71,7 +80,7 @@ def permutations(names, domain, limit=500):
     return [n for n in dict.fromkeys(out) if n not in names][:limit]
 
 
-def enumerate_hosts(domain, *, log, wordlist=None, ct_logs=False, subfinder=False, permute=True,
+def enumerate_hosts(domain, *, log, wordlist=None, ct_logs=False, subfinder=False, amass=False, permute=True,
                     seclists_dir=None, resolver=resolve, workers=20, limit=20000):
     domain = normalize_hostname(domain)
     names = {domain: {"apex"}}
@@ -91,6 +100,11 @@ def enumerate_hosts(domain, *, log, wordlist=None, ct_logs=False, subfinder=Fals
             add(subfinder_names(domain), "subfinder")
         except (OSError, subprocess.SubprocessError):
             log.exception("recon", "subfinder_failed", domain=domain)
+    if amass:
+        try:
+            add(amass_names(domain), "amass")
+        except (OSError, subprocess.SubprocessError):
+            log.exception("recon", "amass_failed", domain=domain)
     source = Path(wordlist or WORDLIST)
     if not wordlist and seclists_dir and len(names) < 5 and (Path(seclists_dir) / SECLISTS_DNS).is_file():
         source = Path(seclists_dir) / SECLISTS_DNS   # thiếu dữ liệu thụ động: dùng top 5000

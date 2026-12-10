@@ -1,0 +1,4 @@
+{"profiles": {"phukiendientu": {"type": "auto",
+                                "login_page": "https://phukiendientu.com/wp-login.php",
+                                "user_env": "phukiendientu_USER", "password_env": "phukiendientu_PASS"}},
+ "hosts": {"phukiendientu.com": ["phukiendientu"]}}
