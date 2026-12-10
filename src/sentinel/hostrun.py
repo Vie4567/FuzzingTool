@@ -1140,6 +1140,10 @@ class HostRun:
         with self._state:
             room = max(0, min(plan["args"]["batch"], room, self.affordable()))
             batch = self.ranker.select(candidates, room, rng=self.rng) if room else []
+            # Đánh dấu `tried` ngay khi chọn (dưới khóa): hai nhánh song song mà prefix cùng phủ
+            # một path sẽ không còn cùng reserve nó — dedup phải ở thời điểm chọn, không phải sau verify.
+            for candidate in batch:
+                self._mark(candidate.path)
             self.reserved_budget += len(batch)
         try:
             sent, hits, verdicts = self._send(batch, prefix, plan["n"])
