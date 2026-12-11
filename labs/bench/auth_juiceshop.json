@@ -1,0 +1,18 @@
+{
+  "profiles": {
+    "juice_lab": {
+      "type": "login",
+      "url": "http://127.0.0.1:3000/rest/user/login",
+      "format": "json",
+      "result": "token",
+      "token_path": "authentication.token",
+      "fields": {
+        "email": {"env": "JUICE_USER"},
+        "password": {"env": "JUICE_PASS"}
+      }
+    }
+  },
+  "hosts": {
+    "127.0.0.1": ["juice_lab"]
+  }
+}

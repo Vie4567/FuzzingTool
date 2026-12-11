@@ -19,19 +19,31 @@ thread waits for its cooldown and AIMD slot, so slots stay strictly spaced while
 up to `concurrency(host)` requests are in flight. Callers must run worker threads
 in a copied context (contextvars.copy_context) so the runtime is inherited.
 
+Application 500s (e.g. an app that answers unknown paths with a fast, identical
+"500 Unexpected path" page): when the breaker opened on 5xx and the sentinel then
+proves the host healthy, the body fingerprints (request path removed) of the 500s
+that repeated before the opening are remembered as the application's answer. A
+later 500 with such a fingerprint that is also fast is classified `app_error`: a
+measured response that does not count against the breaker or AIMD. Slow 500s,
+other 5xx codes, new error pages and transport errors still count as failures,
+and the sentinel SPRT keeps running.
+
 Deliberately NOT done: proxy switching (T-10.3 step 2, P7: without a proxy the
 host stops instead), credentials (F-9), retries (at-most-once: a rate-limited
 request is never resent).
 """
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import hashlib
+import html
 import random
 import re
 import statistics
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from src.coordinator.runtime import check_deadline, current_runtime
 from .aimd import AIMDController, AIMDParams
@@ -45,6 +57,23 @@ from .timeouts import AdaptiveTimeout, TimeoutParams
 SCANNING, BLOCKED_HOST, UNREACHABLE_HOST = "scanning", "stopped_blocked", "unreachable"
 _SLEEP_SLICE = 0.25
 _UNMEASURED = ("not_sent", "stopped", "network_outage")
+APP_ERROR_REPEATS = 3      # same 500 fingerprint seen >= 3 times before a dismissed opening [CS]
+APP_ERROR_MAX = 8          # at most 8 remembered application error pages per host [CS]
+APP_ERROR_FAST = 1.0       # a 500 slower than max(1 s, 3 x sentinel latency) always counts [CS]
+
+
+def error_fingerprint(result, path):
+    """Fingerprint of a 500 body with the request path removed, or None (other status, no body)."""
+    if result.get("status_code") != 500:
+        return None
+    body = result.get("body") or ""
+    if not body:
+        return None
+    for variant in sorted({path, unquote(path), html.escape(path), html.escape(unquote(path))},
+                          key=len, reverse=True):
+        if variant and variant != "/":
+            body = body.replace(variant, "{path}")
+    return hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -83,6 +112,10 @@ class _Host:
         self.sentinel = None  # (url, expected_status)
         self.sentinel_latency = None  # seconds, measured when the sentinel was first fetched
         self.breaker_opened_by_5xx = False
+        self.recent_5xx = deque(maxlen=params.breaker.window)   # fingerprints of recent failing 500s
+        self.app_errors = set()   # 500 fingerprints proven to be the application's answer
+        self.recent = deque(maxlen=params.breaker.window)   # (outcome, status, latency, 500 fingerprint)
+        self.sentinel_last = None   # {"status", "latency"} of the latest sentinel fetch
         self.requests = 0
         self.cooldown_until = None
         self.cooldown_streak = 0
@@ -308,7 +341,7 @@ class RequestEngine:
                 state.breaker.cancel_probe()
             raise
         with self._lock:
-            outcome = self._observe(host, state, result)
+            outcome = self._observe(host, state, result, urlsplit(url).path or "/")
             result["engine"] = {"outcome": outcome, "host_state": state.state, "rps": state.aimd.rps,
                                 "timeout_seconds": state.timeout.value, "breaker": state.breaker.state,
                                 "cooldown_seconds": round(self._cooldown_remaining(state), 3)}
@@ -327,7 +360,10 @@ class RequestEngine:
             if self._probe_sentinel(host, port, state).get("status_code") == state.sentinel[1]:
                 with self._lock:
                     state.breaker.dismiss()
+                    learned = self._learn_app_errors(state)
                 self._emit("breaker_dismissed", host=host, reason="sentinel_healthy")
+                if learned:
+                    self._emit("app_error_learned", host=host, fingerprints=learned)
         if sentinel_due:
             self._check_sentinel(host, port, state)
         return result
@@ -340,11 +376,44 @@ class RequestEngine:
                 return 1
             return state.aimd.concurrency(statistics.median(state.timeout._recent))
 
-    def _observe(self, host, state, result):
+    def _learn_app_errors(self, state):
+        """After a 5xx opening was dismissed by a healthy sentinel: remember the 500 pages that
+        repeated before it. Returns the newly learned fingerprints."""
+        counts = Counter(state.recent_5xx)
+        state.recent_5xx.clear()
+        learned = []
+        for fingerprint, seen in counts.most_common():
+            if seen < APP_ERROR_REPEATS or len(state.app_errors) >= APP_ERROR_MAX:
+                break
+            if fingerprint not in state.app_errors:
+                state.app_errors.add(fingerprint)
+                learned.append(fingerprint)
+        return learned
+
+    def _is_app_error(self, state, result, path):
+        """A fast 500 whose fingerprint is a known application answer (see the module docstring)."""
+        if not state.app_errors or path is None:
+            return False, None
+        fingerprint = error_fingerprint(result, path)
+        latency = result.get("response_time")
+        limit = max(APP_ERROR_FAST, 3 * (state.sentinel_latency or 0.0))
+        known = fingerprint in state.app_errors and latency is not None and latency <= limit
+        return known, fingerprint
+
+    def _observe(self, host, state, result, path=None):
         outcome = classify(result)
         if outcome in ("not_sent", "stopped"):
             state.breaker.cancel_probe()  # nothing was measured
             return outcome
+        fingerprint = None
+        if outcome == "server_error":
+            known, fingerprint = self._is_app_error(state, result, path)
+            if known:
+                outcome = "app_error"
+            elif path is not None:
+                fingerprint = fingerprint or error_fingerprint(result, path)
+                if fingerprint:
+                    state.recent_5xx.append(fingerprint)
         state.requests += 1
         now = self._clock()
         if outcome == "connection_error":
@@ -373,6 +442,7 @@ class RequestEngine:
             if state.breaker.state == UNREACHABLE:
                 state.state = UNREACHABLE_HOST
         latency = result.get("response_time") if result.get("status_code") is not None else None
+        state.recent.append((outcome, result.get("status_code"), latency, fingerprint))
         state.aimd.record(overloaded=outcome in ("rate_limited", "overloaded"), error=failed, latency=latency)
         if latency is not None:
             state.timeout.observe(latency)
@@ -401,7 +471,13 @@ class RequestEngine:
         result = self._dispatch(state.sentinel[0], "GET", host, port, state)
         with self._lock:
             self._observe(host, state, result)
+            self._note_sentinel(state, result)
         return result
+
+    @staticmethod
+    def _note_sentinel(state, result):
+        if result.get("attempted"):
+            state.sentinel_last = {"status": result.get("status_code"), "latency": result.get("response_time")}
 
     def sentinel_healthy(self, host, port):
         """True only when the sentinel answers its expected status at a normal speed: at most
@@ -419,6 +495,7 @@ class RequestEngine:
         result = self._dispatch(url, "GET", host, port, state)
         with self._lock:
             outcome = self._observe(host, state, result)
+            self._note_sentinel(state, result)
             if outcome in _UNMEASURED or state.state != SCANNING:
                 return
             failed = result.get("status_code") != expected
@@ -426,6 +503,52 @@ class RequestEngine:
             self._emit("sentinel", host=host, failed=failed, llr=round(state.sprt.llr, 3))
             if verdict == BLOCKED:
                 self._stop_host(host, state, "sentinel_sprt_blocked")
+
+    def evidence(self, host):
+        """Public measurements for an operator/planner deciding how to react to 5xx: the last
+        `breaker.window` measured outcomes, 5xx vs other latency, distinct 500 pages and the sentinel.
+        `diagnosis` (deterministic): no_5xx | app_errors (fast 500s, few distinct pages, healthy
+        sentinel: slowing down will not help) | host_strain (slow 5xx or failing sentinel: back off)
+        | unclear. Holds no body, header or URL."""
+        with self._lock:
+            state = self._hosts.get(host)
+            if state is None:
+                return None
+            rows = list(state.recent)
+            sentinel_latency = state.sentinel_latency
+            sentinel = None
+            healthy = None
+            limit = max(APP_ERROR_FAST, 3 * (sentinel_latency or 0.0))
+            if state.sentinel is not None:
+                last = state.sentinel_last
+                if last is not None:
+                    healthy = (last["status"] == state.sentinel[1] and last["latency"] is not None
+                               and last["latency"] <= limit)
+                sentinel = {"expected_status": state.sentinel[1], "baseline_latency": sentinel_latency,
+                            "last": last, "healthy": healthy}
+            known_pages = len(state.app_errors)
+
+        def p50(values):
+            values = [v for v in values if v is not None]
+            return round(statistics.median(values), 3) if values else None
+
+        five = [r for r in rows if r[1] is not None and 500 <= r[1] <= 599]
+        other = [r for r in rows if r[1] is not None and not 500 <= r[1] <= 599]
+        pages = {r[3] for r in five if r[3]}
+        lat5 = p50(r[2] for r in five)
+        if not five:
+            diagnosis = "no_5xx"
+        elif healthy is False or (lat5 is not None and lat5 > limit):
+            diagnosis = "host_strain"
+        elif healthy and all(r[1] == 500 for r in five) and len(pages) <= 3:
+            diagnosis = "app_errors"
+        else:
+            diagnosis = "unclear"
+        return {"window": len(rows), "outcomes": dict(Counter(r[0] for r in rows)),
+                "status_5xx": dict(Counter(str(r[1]) for r in five)),
+                "p50_latency_5xx": lat5, "p50_latency_other": p50(r[2] for r in other),
+                "slow_threshold": round(limit, 3), "distinct_500_pages": len(pages),
+                "known_app_error_pages": known_pages, "sentinel": sentinel, "diagnosis": diagnosis}
 
     def snapshot(self):
         with self._lock:

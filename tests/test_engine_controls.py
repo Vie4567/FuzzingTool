@@ -2,6 +2,8 @@
 circuit breaker, Wilks timeout, SPRT, network canary and the engine state
 machine. No sockets (socket.create_connection is blocked), no LLM, no DNS.
 """
+import html
+import json
 import math
 import random
 import unittest
@@ -16,7 +18,8 @@ from src.engine.authorization import (DispatchNotAuthorized, ExecutionAuthorizat
                                       require_dispatch_authorization)
 from src.engine.breaker import CLOSED, HALF_OPEN, OPEN, UNREACHABLE, BreakerParams, CircuitBreaker
 from src.engine.canary import OFFLINE, ONLINE, UNAVAILABLE, CanaryParams, NetworkMonitor
-from src.engine.request_engine import EngineParams, HostUnavailable, RequestEngine, classify, parse_retry_after
+from src.engine.request_engine import (EngineParams, HostUnavailable, RequestEngine, classify,
+                                       error_fingerprint, parse_retry_after)
 from src.engine.target import authorize_target, parse_target_url, read_paths
 from src.engine.scope_file import ScopeFile, is_denied_ip
 from src.engine.sprt import BLOCKED, CLEAR, CONTINUE, BlockDetector
@@ -406,10 +409,15 @@ class FakeTransport:
         from src.coordinator.telemetry import record_http_attempt
         record_http_attempt(kind="target")
         item = FakeTransport.script.pop(0)
+        extra = {}
+        if isinstance(item, dict):   # {"status", "body", "response_time"}
+            extra = {k: v for k, v in item.items() if k != "status"}
+            item = item["status"]
         status, headers = item if isinstance(item, tuple) else (item, {})
         FakeTransport.sent.append((url, method, timeout))
         result = {"url": url, "method": method, "attempted": True, "status_code": status, "headers": headers,
                   "response_time": 0.01, "error": None, "stop_reason": None}
+        result.update(extra)
         if status is None:
             result["error"] = {"error_type": "transport_error"}
         return result
@@ -474,6 +482,113 @@ class EngineStateTests(NoSocketTestCase):
         self.assertEqual(result["engine"]["breaker"], CLOSED)
         self.assertEqual(engine.snapshot()["127.0.0.1"]["rps"], rps_before / 2)
         self.assertEqual(len(FakeTransport.sent), 6)
+
+    @staticmethod
+    def app500(path, response_time=0.005, text="Unexpected path"):
+        return {"status": 500, "response_time": response_time,
+                "body": f"<title>Error: {text}: {path}</title><p>{text}: {html.escape(path)}</p>"}
+
+    def test_error_fingerprint_removes_request_path(self):
+        a = error_fingerprint({"status_code": 500, "body": self.app500("/api/a b")["body"]}, "/api/a b")
+        b = error_fingerprint({"status_code": 500, "body": self.app500("/rest/x/<y>")["body"]}, "/rest/x/<y>")
+        c = error_fingerprint({"status_code": 500, "body": self.app500("/q", text="Boom")["body"]}, "/q")
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+        self.assertIsNone(error_fingerprint({"status_code": 502, "body": "x"}, "/q"))
+        self.assertIsNone(error_fingerprint({"status_code": 500, "body": ""}, "/q"))
+
+    def test_app_500_learned_only_after_healthy_sentinel(self):
+        engine = self.engine()
+        events = []
+        engine._on_event = lambda name, payload: events.append(name)
+        base = "http://127.0.0.1:9000"
+        paths = [f"/api/p{i}" for i in range(12)]
+        FakeTransport.script = ([self.app500(p) for p in paths[:5]] + [200]   # 5 x 500 open, sentinel 200
+                                + [self.app500(p) for p in paths[5:12]]        # learned: app_error
+                                + [self.app500("/api/slow", response_time=2.0)]  # slow: still a failure
+                                + [self.app500("/api/new", text="Database down")])  # new page: failure
+        with engine_session(self.config, self.lab):
+            engine.register_sentinel(base + "/", latency=0.01)
+            first = [engine.fetch(base + p)["engine"]["outcome"] for p in paths[:5]]
+            later = [engine.fetch(base + p)["engine"]["outcome"] for p in paths[5:12]]
+            slow = engine.fetch(base + "/api/slow")["engine"]["outcome"]
+            new = engine.fetch(base + "/api/new")["engine"]["outcome"]
+        self.assertEqual(first, ["server_error"] * 5)
+        self.assertEqual(later, ["app_error"] * 7)
+        self.assertEqual((slow, new), ("server_error", "server_error"))
+        self.assertIn("breaker_dismissed", events)
+        self.assertEqual(events.count("app_error_learned"), 1)
+        snap = engine.snapshot()["127.0.0.1"]
+        self.assertEqual((snap["breaker"], snap["open_streak"]), (CLOSED, 0))
+        self.assertEqual(len(FakeTransport.sent), 15)   # 14 candidates + 1 sentinel probe
+
+    def test_evidence_diagnoses_app_errors_vs_host_strain(self):
+        base = "http://127.0.0.1:9000"
+        with self.subTest("fast uniform 500s, healthy sentinel"):
+            FakeTransport.script = [self.app500(f"/api/p{i}") for i in range(5)] + [200] + [404] * 3
+            engine = self.engine()
+            with engine_session(self.config, self.lab):
+                engine.register_sentinel(base + "/", latency=0.01)
+                for i in range(5):
+                    engine.fetch(base + f"/api/p{i}")
+                for i in range(3):
+                    engine.fetch(base + f"/x{i}")
+            found = engine.evidence("127.0.0.1")
+            self.assertEqual(found["diagnosis"], "app_errors")
+            self.assertEqual((found["distinct_500_pages"], found["known_app_error_pages"]), (1, 1))
+            self.assertTrue(found["sentinel"]["healthy"])
+            self.assertEqual(found["status_5xx"], {"500": 5})
+            self.assertNotIn("body", json.dumps(found))
+        with self.subTest("slow 500s"):
+            FakeTransport.script = [self.app500(f"/api/p{i}", response_time=3.0) for i in range(4)]
+            engine = self.engine()
+            with engine_session(self.config, self.lab):
+                engine.register_sentinel(base + "/", latency=0.01)
+                for i in range(4):
+                    engine.fetch(base + f"/api/p{i}")
+            self.assertEqual(engine.evidence("127.0.0.1")["diagnosis"], "host_strain")
+        with self.subTest("failing sentinel"):
+            FakeTransport.script = [self.app500(f"/api/p{i}") for i in range(5)] + [502]
+            engine = self.engine()
+            with engine_session(self.config, self.lab):
+                engine.register_sentinel(base + "/", latency=0.01)
+                for i in range(5):
+                    engine.fetch(base + f"/api/p{i}")
+            found = engine.evidence("127.0.0.1")
+            self.assertFalse(found["sentinel"]["healthy"])
+            self.assertEqual(found["diagnosis"], "host_strain")
+        with self.subTest("no sentinel probe yet: never claims app_errors"):
+            FakeTransport.script = [self.app500(f"/api/p{i}") for i in range(3)]
+            engine = self.engine()
+            with engine_session(self.config, self.lab):
+                for i in range(3):
+                    engine.fetch(base + f"/api/p{i}")
+            self.assertEqual(engine.evidence("127.0.0.1")["diagnosis"], "unclear")
+        self.assertIsNone(self.engine().evidence("10.0.0.1"))
+
+    def test_app_500_never_learned_without_sentinel(self):
+        engine = self.engine()
+        base = "http://127.0.0.1:9000"
+        FakeTransport.script = [self.app500(f"/api/p{i}") for i in range(5)]
+        with engine_session(self.config, self.lab):
+            outcomes = [engine.fetch(base + f"/api/p{i}")["engine"]["outcome"] for i in range(5)]
+            with self.assertRaises(HostUnavailable) as caught:
+                engine.fetch(base + "/api/p5")
+        self.assertEqual(outcomes, ["server_error"] * 5)
+        self.assertEqual(caught.exception.args[0], "host_breaker_open")
+        self.assertEqual(engine._hosts["127.0.0.1"].app_errors, set())
+
+    def test_app_500_not_learned_when_sentinel_fails(self):
+        engine = self.engine()
+        base = "http://127.0.0.1:9000"
+        FakeTransport.script = [self.app500(f"/api/p{i}") for i in range(5)] + [500]
+        with engine_session(self.config, self.lab):
+            engine.register_sentinel(base + "/", latency=0.01)
+            for i in range(5):
+                engine.fetch(base + f"/api/p{i}")
+            with self.assertRaises(HostUnavailable):
+                engine.fetch(base + "/api/p5")
+        self.assertEqual(engine._hosts["127.0.0.1"].app_errors, set())
 
     def test_sentinel_sprt_blocks_host(self):
         engine = self.engine(params=EngineParams(sentinel_every=2))

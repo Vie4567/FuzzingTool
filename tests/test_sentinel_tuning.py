@@ -233,6 +233,11 @@ class LoopbackTests(unittest.TestCase):
         self.assertIn("cooldown", incidents[0]["events"])
         self.assertIn("cooldown", [e["event"] for e in llm.states[0]["events"]])
         self.assertEqual(llm.states[0]["operator_limits"]["rate"], 50.0)
+        # planner nhận bằng chứng đo được (không chỉ tên sự cố): 429 không phải 5xx
+        evidence = llm.states[0]["evidence"]["anonymous"]
+        self.assertEqual(evidence["diagnosis"], "no_5xx")
+        self.assertGreater(evidence["window"], 0)
+        self.assertIn("rate_limited", evidence["outcomes"])
         # LLM quyết ngay trong batch: giữa 429 và quyết định chỉ có các fetch đã nằm trong cửa sổ
         # inflight (tối đa 16), không phải cả batch còn lại.
         index = next(i for i, r in enumerate(records) if r["kind"] == "decision"

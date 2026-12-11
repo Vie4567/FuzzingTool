@@ -335,6 +335,7 @@ class HostRun:
         self._auth_good, self._auth_unproven, self.auth_dropped, self.auth_events = {}, set(), [], []
         self._auth_streak = {}   # profile -> path vừa nhận 401/redirect liên tiếp
         self._engines = []   # (engine, rate_factor) mọi engine của host: tune/pause áp cho cả engine có auth
+        self._latest_engine = {}   # profile (None = ẩn danh) -> engine mới nhất, cho bằng chứng sự cố
         self._incident_lock, self._react_lock = threading.Lock(), threading.Lock()
         self._dispatch_pool = None
 
@@ -405,6 +406,8 @@ class HostRun:
             self.log.info("engine", name, profile=label, **{k: v for k, v in payload.items() if k != "host"})
             if name in INCIDENT_EVENTS:
                 self._incident(name, dict(payload, profile=label))
+            elif name == "breaker_dismissed":
+                self._resolve_incident("breaker_open", label)
 
         params = self.engine_params
         if rate_factor != 1.0:   # request có auth đi chậm hơn (rps_auth = rps / 2)
@@ -427,6 +430,7 @@ class HostRun:
                         timeout=self.tuning.get("timeout"))
         with self._state:
             self._engines.append((engine, rate_factor))
+            self._latest_engine[label] = engine
         return engine
 
     def _new_verifier(self, engine):
@@ -451,6 +455,21 @@ class HostRun:
         if first and 200 <= first["status_code"] < 400:
             self.engine.register_sentinel(self.target.url, first["status_code"],
                                           latency=first.get("response_time"))
+
+    def _profile_sentinel(self, http):
+        """Engine có credential là engine riêng (breaker riêng): không có sentinel thì 5xx của app
+        trên path đoán không bao giờ được sentinel bác bỏ và breaker mở tới UNREACHABLE (bằng chứng:
+        Juice Shop 20261210, 500 "Unexpected path" làm profile juice_lab unreachable). Gửi trang gốc
+        một lần QUA engine đó (tính budget, có credential) và lấy status/latency đó làm sentinel."""
+        if self.grounding is None:
+            return
+        try:
+            result = http.fetch(self.target.url)
+        except STOPS:
+            return
+        status = result.get("status_code")
+        if status is not None and 200 <= status < 400:
+            http.engine.register_sentinel(self.target.url, status, latency=result.get("response_time"))
 
     def spent(self):
         return self.requests_offset + self.budget.requests
@@ -1028,6 +1047,18 @@ class HostRun:
         with self._incident_lock:
             self._incidents = (self._incidents + [dict(payload, event=kind)])[-20:]
 
+    def _resolve_incident(self, kind, label):
+        """Sentinel đã chứng minh host khỏe ngay sau lần mở breaker (5xx là câu trả lời của app):
+        rút sự cố đó khỏi hàng đợi để planner không pause/hạ rate vì một sự cố đã bị bác bỏ (bằng
+        chứng: Juice Shop 20261210T2200, planner hạ 16 -> 0,5 rps sau 6 lần mở đã được dismiss)."""
+        with self._incident_lock:
+            for index in range(len(self._incidents) - 1, -1, -1):
+                item = self._incidents[index]
+                if item.get("event") == kind and item.get("profile") == label:
+                    del self._incidents[index]
+                    self.log.info("incident", "resolved", incident=kind, profile=label, reason="sentinel_healthy")
+                    return
+
     def _gate(self):
         """Gọi quanh mỗi fetch. Có sự cố chờ: luồng này xử lý; luồng khác đang xử lý: chờ quyết định.
         Bỏ qua nếu luồng đang giữ `_state` (planner cần khoá đó, chờ ở đây sẽ deadlock). Giữ `_verify`
@@ -1058,9 +1089,10 @@ class HostRun:
                 return
             self.incident_calls += 1
             host = self.engine.snapshot().get(self.target.host, {})
+            evidence = self._incident_evidence()
             with self._state:
                 state = {"events": events, "operator_limits": self._limits(), "current_tuning": self.tuning,
-                         "engine": host, "requests_spent": self.spent(), "requests_left": self.remaining(),
+                         "engine": host, "evidence": evidence, "requests_spent": self.spent(), "requests_left": self.remaining(),
                          "seconds_left": round(current_runtime().deadline - time.monotonic(), 1),
                          "phase": self.phase.get(), "incidents_handled": self.incident_calls - 1,
                          "branches": [{"prefix": b["prefix"], "spent": b["spent"], "closed": b["closed"],
@@ -1084,6 +1116,23 @@ class HostRun:
                 self._close(branch, "planner_incident")
         finally:
             self._react_lock.release()
+
+    def _incident_evidence(self):
+        """Bằng chứng đo được cho planner, theo từng engine (ẩn danh / mỗi profile): planner chỉ thấy
+        tên sự cố thì coi mọi breaker_open là "target đang chặn" và hạ rate, kể cả khi 5xx là câu trả
+        lời nhanh, đồng dạng của ứng dụng (Juice Shop 20261210T2200: 16 -> 0,5 rps vô ích)."""
+        with self._state:
+            engines = dict(self._latest_engine)
+        rows = {}
+        for label, engine in engines.items():
+            try:
+                found = engine.evidence(self.target.host)
+            except Exception:   # bằng chứng là phụ: lỗi ở đây không được chặn xử lý sự cố
+                self.log.exception("incident", "evidence_failed", profile=label)
+                continue
+            if found is not None:
+                rows[label or "anonymous"] = found
+        return rows
 
     def _pause(self, seconds, decision):
         """Ngưng gửi theo yêu cầu planner; không quá MAX_PAUSE và 1/4 thời gian còn lại của phiên."""
@@ -1310,6 +1359,7 @@ class HostRun:
             http = _Journaled(self, engine, kind="auth")
             verifier = self._new_verifier(http)
             start = self.budget.requests   # crawl có auth + reveal dùng CHUNG trần reveal_cap
+            self._profile_sentinel(http)
             if self._auth_crawl(profile, _Journaled(self, engine, kind="auth_crawl"), verifier):
                 self._probe_with_token(http, verifier, profile, with_parameters=False, start=start)
             self._rebuild()
@@ -1335,6 +1385,7 @@ class HostRun:
             engine = self._new_engine(credentials=profile.headers, label=profile.name, rate_factor=0.5)
             http = _Journaled(self, engine, kind="auth")
             verifier = self._new_verifier(http)
+            self._profile_sentinel(http)
             expired = False
             for path in (closed + verified)[:40]:
                 if self.remaining() <= 6:
