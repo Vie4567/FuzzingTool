@@ -100,6 +100,38 @@ def generic_paths(seclists_dir=None):
     return list(lexicon()["generic_paths"])
 
 
+DEFAULT_SECLISTS = ROOT / "knowledge_store" / "SecLists"
+# Thang wordlist generic theo tầng: nhánh cạn ứng viên ở tầng t thì leo lên t+1 thay vì đóng.
+# Tầng 0 = list đóng gói (không cần SecLists); các tầng sau chỉ có khi file tồn tại.
+TIER_FILES = (("Discovery/Web-Content/common.txt", 5_000),
+              ("Discovery/Web-Content/raft-small-words.txt", 20_000))
+
+
+@lru_cache(maxsize=8)
+def generic_tiers(seclists_dir=None):
+    """Các tầng path generic (tuple các tuple), tầng sau đã trừ path của tầng trước.
+
+    `seclists_dir` None -> chỉ tầng 0 (CLI tự trỏ tới DEFAULT_SECLISTS nếu có, để test tất định).
+    Không tải gì từ mạng, không gửi gì."""
+    tiers, seen = [], set()
+    bundled = tuple(dict.fromkeys(lexicon()["generic_paths"]))
+    tiers.append(bundled)
+    seen.update(bundled)
+    if not seclists_dir:
+        return tuple(tiers)
+    base = Path(seclists_dir)
+    for relative, cap in TIER_FILES:
+        path = base / relative
+        if not path.is_file():
+            continue
+        items = tuple(i for i in dict.fromkeys(_read_list(path)[:cap])
+                      if i not in seen and " " not in i and not i.startswith("~"))
+        seen.update(items)
+        if items:
+            tiers.append(items)
+    return tuple(tiers)
+
+
 @lru_cache(maxsize=1)
 def sensitive_paths():
     """File/thư mục nhạy cảm phổ biến (knowledge/sensitive_files.json): .env, .git, backup, log, khoá…

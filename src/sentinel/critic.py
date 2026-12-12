@@ -27,6 +27,17 @@ def wilson_upper(hits, n, z=1.96):
     return min(1.0, (centre + spread) / (1 + z * z / n))
 
 
+def wilson_lower(hits, n, z=1.96):
+    """Cận dưới Wilson: y_base từ 50 request baseline rất nhiễu (2/50 = 4% làm MỘT lượt trắng
+    0/100 đã thành low_yield vì cận trên 0/100 = 3.7%). Critic so với cận dưới cho bền."""
+    if n <= 0:
+        return 0.0
+    p = hits / n
+    centre = p + z * z / (2 * n)
+    spread = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    return max(0.0, (centre - spread) / (1 + z * z / n))
+
+
 def signals(history, recent, y_base):
     """history: [{sent, hits, rewarded, unstable, expected_new_tp}] theo thứ tự;
     recent: các verdict mới nhất của nhánh."""
@@ -55,17 +66,23 @@ def signals(history, recent, y_base):
     return found
 
 
-def tier(found, streak, replanned):
-    """(bậc, streak mới). Riêng uniform_response không leo bậc: đó là lỗi baseline.
+NON_ESCALATING = ("uniform_response", "below_claim")
+
+
+def tier(found, streak, replanned, patience=1.0):
+    """(bậc, streak mới). uniform_response (lỗi baseline) và below_claim (LLM hứa quá tay —
+    nói về độ tin của LLM, không nói nhánh đã cạn) không leo bậc.
 
     Một zero_hits dứt khoát (>= DECISIVE_ZERO request trong window mà 0 reward) đóng
-    nhánh ngay (orange) không chờ PATIENCE: trên site thật ngân sách thường chỉ đủ
-    ~1 lượt/nhánh, nếu phải chờ 2 lượt thì nhánh chết không bao giờ kịp đóng và mọi
-    phiên kết thúc vì cạn ngân sách thay vì all_branches_closed."""
-    if not [s for s in found if s["signal"] != "uniform_response"]:
+    nhánh ngay (orange) không chờ PATIENCE — CHỈ khi budget chật (patience <= 1): trên site
+    thật ngân sách thường chỉ đủ ~1 lượt/nhánh. Khi budget dư, `patience` > 1 nhân số lượt
+    xấu liên tiếp cần có: hit thường tới muộn sau chuỗi lượt trắng (crAPI /community 0,0,0,2;
+    Juice / 0,0,0,2,2,2) vì ứng viên được thử theo thứ tự điểm."""
+    if not [s for s in found if s["signal"] not in NON_ESCALATING]:
         return "green", 0
     streak += 1
-    decisive = any(s["signal"] == "zero_hits" and s.get("value", 0) >= DECISIVE_ZERO for s in found)
-    if decisive or streak >= PATIENCE:
+    decisive = patience <= 1.0 and any(s["signal"] == "zero_hits" and s.get("value", 0) >= DECISIVE_ZERO
+                                       for s in found)
+    if decisive or streak >= math.ceil(PATIENCE * max(1.0, patience)):
         return ("red" if replanned else "orange"), streak
     return "yellow", streak

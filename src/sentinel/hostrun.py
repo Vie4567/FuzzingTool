@@ -38,7 +38,7 @@ from src.discovery.candidates import Candidate, generate, normalize_path, path_h
 from src.discovery.fragments import analyze_paths, split_words, template
 from src.discovery.grounding import Grounding, GroundingParams, GroundingResult
 from src.discovery.journal import AuditJournal, JournalCorrupt, SessionLock, load_checkpoint
-from src.discovery.lexicon import asset_segments, fuzz_values, generic_paths, lexicon
+from src.discovery.lexicon import asset_segments, fuzz_values, generic_paths, generic_tiers, lexicon
 from src.discovery.slots import extract_slots
 from src.discovery.classify import safe_user_regex
 from src.discovery.params import ParameterProber
@@ -162,6 +162,10 @@ class Params:
     value_fuzz: bool = False         # P2.4: fuzz GIÁ TRỊ theo vị trí (id-slot trong path); xâm nhập, opt-in
     value_fuzz_max: int = 60         # [CS] trần request cho pha value-fuzz
     prefix_steer: bool = True        # P3: lesson prefix đã kiểm chứng dịch tỉ lệ chia budget ban đầu
+    max_revive: int = 2              # [CS] số lần một nhánh đã đóng được mở lại ở tầng wordlist sau
+    sweep_min_share: float = 0.05    # [CS] chỉ hồi sinh nhánh khi phần fuzz còn >= tỉ lệ này của budget
+    plentiful_share: float = 0.25    # [CS] phần fuzz còn >= tỉ lệ này = budget dư: LLM không tự đóng nhánh
+    tier_dir: str = None             # thư mục SecLists cho thang wordlist (None -> dùng seclists_dir)
 
     def __post_init__(self):
         if self.rollout not in ("act", "shadow"):
@@ -180,6 +184,10 @@ class Params:
             raise ValueError("auth_crawl_share must be 0..0.5 and auth_crawl_pages 0..1000")
         if not 0 <= self.value_fuzz_max <= 10_000:
             raise ValueError("value_fuzz_max must be 0..10000")
+        if not (0 <= self.max_turns <= 10_000 and 0 <= self.max_revive <= 10):
+            raise ValueError("max_turns must be 0..10000 and max_revive 0..10")
+        if not (0.0 <= self.sweep_min_share <= 1.0 and 0.0 <= self.plentiful_share <= 1.0):
+            raise ValueError("sweep_min_share and plentiful_share must be 0..1")
         object.__setattr__(self, "weights", tuple(self.weights))
         if len(self.weights) != 4 or any(w < 0 for w in self.weights):
             raise ValueError("weights must be four non-negative numbers")
@@ -365,7 +373,7 @@ class HostRun:
                 self.log.info("session", "resume", epoch=self.epoch, spent=self.requests_offset,
                               interrupted=len(self.interrupted))
             else:
-                params = {k: v for k, v in asdict(self.params).items() if k not in ("har", "seclists_dir")}
+                params = {k: v for k, v in asdict(self.params).items() if k not in ("har", "seclists_dir", "tier_dir")}
                 self.journal.append("session_start", dict(start, params=params, llm=self.brain.enabled,
                                                           profiles=[p.name for p in self.profiles]))
                 self.log.info("session", "start", target=self.target.url, budget=start["budget"],
@@ -781,14 +789,80 @@ class HostRun:
                  for axis in set(self.global_words) | set(branch["words"])}
         pool = {c.path: c for c in self._generate(words, observed=unfetched)
                 if self._owner(c.path) == branch["prefix"]}
+        items = []
         if branch["prefix"] != "/":
-            for item in generic_paths(self.params.seclists_dir)[:self.params.generic_per_branch]:
-                path = normalize_path(branch["prefix"] + "/" + item)
-                if path and path not in pool and path_hash(path) not in self.tried \
-                        and self._owner(path) == branch["prefix"]:
-                    pool[path] = Candidate(path, "seclists", "_generic", tuple(split_words(item)),
-                                           sources={"seclists"})
+            items.extend(generic_paths(self.params.seclists_dir)[:self.params.generic_per_branch])
+        # Tầng wordlist (generic_tiers): tầng 0 là list đóng gói (đã có trong _generate / ở trên);
+        # nhánh cạn ứng viên thì leo tầng (_escalate) thay vì đóng `no_candidates`.
+        for tier in generic_tiers(self.params.tier_dir or self.params.seclists_dir)[1:branch.get("tier", 0) + 1]:
+            items.extend(tier)
+        base = branch["prefix"] if branch["prefix"] != "/" else self.target.base_path
+        for item in items:
+            path = normalize_path(base.rstrip("/") + "/" + item)
+            if path and path not in pool and path_hash(path) not in self.tried \
+                    and self._owner(path) == branch["prefix"]:
+                pool[path] = Candidate(path, "seclists", "_generic", tuple(split_words(item)),
+                                       sources={"seclists"})
         return list(pool.values())
+
+    def _escalate(self, branch):
+        """Leo một tầng wordlist nếu còn; trả True khi đã leo. Gọi dưới self._state."""
+        if branch.get("tier", 0) + 1 >= len(generic_tiers(self.params.tier_dir or self.params.seclists_dir)):
+            return False
+        branch["tier"] = branch.get("tier", 0) + 1
+        self.journal.append("branch_tier", {"prefix": branch["prefix"], "tier": branch["tier"]})
+        self.log.info("branch", "tier_up", branch=branch["prefix"], tier=branch["tier"])
+        return True
+
+    def _plentiful(self):
+        """Budget fuzz còn dư: request gần như không tốn, đừng đóng nhánh còn ứng viên."""
+        return self.affordable() >= self.budget.max_requests * self.params.plentiful_share
+
+    def _patience(self):
+        """Hệ số kiên nhẫn của critic theo budget còn lại trên mỗi nhánh mở (1 = chật, tối đa 3)."""
+        open_count = max(1, sum(not b["closed"] for b in self.branches))
+        return max(1.0, min(3.0, max(0, self.affordable()) / open_count / 1500))
+
+    def _turn_limit(self):
+        """max_turns=0: tự tính theo budget (cầu chì chống lặp, không phải điều kiện dừng thường)."""
+        if self.params.max_turns:
+            return self.params.max_turns
+        fuzz = self.budget.max_requests * (1 - self.params.control_reserve)
+        return max(40, math.ceil(2 * fuzz / max(1, self.params.batch)))
+
+    def _revive(self):
+        """Mọi nhánh đã đóng mà budget fuzz còn dư: mở lại nhánh đóng vì critic/LLM/hết ứng viên ở
+        tầng wordlist kế tiếp (mỗi nhánh tối đa max_revive lần). Nhánh đóng vì host (nothing_sent,
+        sự cố) không hồi sinh. Trả True nếu có nhánh được mở lại."""
+        floor = max(2 * self.params.batch, self.budget.max_requests * self.params.sweep_min_share)
+        if self.stop_reason or self.budget.stop_reason or self.affordable() < floor:
+            return False
+        with self._state:
+            revived = []
+            for branch in self.branches:
+                reason = branch["closed"] or ""
+                if not reason or reason in ("nothing_sent", "planner_incident") \
+                        or branch.get("revived", 0) >= self.params.max_revive:
+                    continue
+                branch["revived"] = branch.get("revived", 0) + 1
+                self._escalate(branch)
+                if not self._candidates(branch):
+                    continue
+                # Giữ nguyên history (lesson prefix/graph/báo cáo tính tổng trên nó); critic và _pick
+                # chỉ nhìn các lượt từ mốc `since` — xoá history làm lesson ghi "/api: 0 hit" dù có 15.
+                branch.update(closed=None, streak=0, replanned=False, last_chance=False, signatures=[],
+                              note=None, recent=[], since=len(branch["history"]))
+                revived.append(branch)
+            if not revived:
+                return False
+            share = max(0, self.affordable()) // len(revived)
+            for branch in revived:
+                branch["budget"] = branch["spent"] + share
+            self.journal.append("branch_revive", {"prefixes": [b["prefix"] for b in revived],
+                                                  "budget": share,
+                                                  "tiers": {b["prefix"]: b.get("tier", 0) for b in revived}})
+        self.log.info("branch", "revived", branches=[b["prefix"] for b in revived], budget=share)
+        return True
 
     def _decide(self, role, operation, allowed, state, default, *, branch=None, turn=None, **meta):
         """Hỏi LLM (qua MCP), ghi cả hai lựa chọn, trả về quyết định được dùng."""
@@ -902,7 +976,7 @@ class HostRun:
         """Nhánh chưa chạy theo thứ tự kế hoạch, sau đó Thompson Beta(1, 9) (T-8.0)."""
         free = [b for b in self.branches if not b["closed"] and b["prefix"] not in busy]
         for branch in free:
-            if not branch["history"]:
+            if not branch["history"][branch.get("since", 0):]:
                 return branch
 
         def draw(branch):
@@ -936,7 +1010,7 @@ class HostRun:
                         elif self.affordable() <= 0:
                             self.stop_reason = None if busy else "budget_reserve"
                             break
-                        elif self.turn >= self.params.max_turns:
+                        elif self.turn >= self._turn_limit():
                             self.stop_reason = "max_turns"
                         if self.stop_reason:
                             break
@@ -948,6 +1022,10 @@ class HostRun:
                     context = contextvars.copy_context()
                     busy[pool.submit(context.run, self._turn, branch, number)] = branch
                 if not busy:
+                    # Không còn nhánh mở: budget dư thì hồi sinh nhánh ở tầng wordlist sau
+                    # thay vì dừng all_branches_closed khi mới dùng ~20% budget.
+                    if not self.stop_reason and self._revive():
+                        continue
                     break
                 done, _ = wait(list(busy), return_when=FIRST_COMPLETED)
                 for future in done:
@@ -1173,6 +1251,9 @@ class HostRun:
             room = min(branch["budget"] - branch["spent"], self.affordable())
             if room > 0:
                 candidates = self._candidates(branch)
+                while not candidates and self._escalate(branch):
+                    candidates = self._candidates(branch)
+            plentiful = self._plentiful()
         if room <= 0:
             return self._close(branch, "branch_budget")
         size = min(self.params.batch, room, len(candidates))
@@ -1186,9 +1267,21 @@ class HostRun:
                      "critic_note": branch["note"], "candidates_available": len(candidates),
                      "confirmed": [p for p in self.confirmed if self._owner(p) == prefix][-30:],
                      "observed": [p for p in self.observed if self._owner(p) == prefix][:40],
-                     "cooccurring": self._cooccurring(prefix), "naming": self.model.style_for(prefix)}
+                     "cooccurring": self._cooccurring(prefix), "naming": self.model.style_for(prefix),
+                     "budget_plentiful": plentiful,
+                     "request_cost": ("cheap: budget is plentiful; keep fuzzing while candidates remain, "
+                                      "late hits after empty batches are normal" if plentiful else
+                                      "scarce: prefer the best candidates")}
         allowed = ["fuzz.endpoints", "verify.calibrate", "branch.propose", "branch.complete"]
         plan = self._decide("branch agent", "branch_turn", allowed, state, default, branch=prefix, turn=number)
+        if plan["action"] == "branch.complete" and plan["source"] == "llm" and candidates and plentiful:
+            # Bằng chứng bench 10–11/12: LLM đóng VAmPI `/` khi còn 6251 ứng viên, crAPI /community
+            # còn 3535 ("not worth the remaining budget") rồi run dừng ở ~18% budget. Budget dư
+            # thì code từ chối; LLM vẫn chọn batch/từ vựng ở lượt sau.
+            self.journal.append("complete_overridden", {"n": plan["n"], "branch": prefix,
+                                                        "candidates": len(candidates)})
+            self.log.info("decision", "complete_overridden", branch=prefix, candidates=len(candidates))
+            plan = dict(default, n=plan["n"], source=plan["source"])
         if plan["action"] == "branch.complete":
             return self._close(branch, "agent_complete" if plan["source"] == "llm" else "no_candidates")
         if plan["action"] == "branch.propose":
@@ -1209,6 +1302,8 @@ class HostRun:
             if plan["args"]["words"]:
                 for axis, items in plan["args"]["words"].items():
                     branch["words"][axis] = list(dict.fromkeys(branch["words"].get(axis, []) + items))[-60:]
+                candidates = self._candidates(branch)
+            while not candidates and self._escalate(branch):
                 candidates = self._candidates(branch)
         if not candidates:
             return self._close(branch, "no_candidates")
@@ -1270,13 +1365,20 @@ class HostRun:
             return []
 
     def _review(self, branch, decision):
-        found = critic.signals(branch["history"], branch["recent"], self.y_base)
-        recent = branch["history"][-3:]
+        n = self.params.baseline_batch
+        y_floor = critic.wilson_lower(round((self.y_base or 0.0) * n), n)   # baseline 50 req rất nhiễu
+        window = branch["history"][branch.get("since", 0):]   # sau hồi sinh: chỉ các lượt mới
+        found = critic.signals(window, branch["recent"], y_floor)
+        recent = window[-3:]
         if len(branch["signatures"]) == 3 and len(set(branch["signatures"])) == 1 \
                 and not sum(t["hits"] for t in recent):
             found.append({"signal": "repeated_call", "value": 3})
-        level, branch["streak"] = critic.tier(found, branch["streak"], branch["replanned"])
-        if any(s["signal"] == "repeated_call" for s in found) and level in ("green", "yellow"):
+        level, branch["streak"] = critic.tier(found, branch["streak"], branch["replanned"],
+                                              patience=self._patience())
+        # repeated_call ép leo bậc chỉ khi budget chật: offline mọi lượt đều cùng chữ ký (words {},
+        # batch 100) nên tín hiệu này chỉ là bản sao của "3 lượt trắng" (Juice `/` bị đóng vì nó).
+        if any(s["signal"] == "repeated_call" for s in found) and level in ("green", "yellow") \
+                and self._patience() <= 1.0:
             level = "red" if branch["replanned"] else "orange"
         branch["note"] = found or None
         if found:

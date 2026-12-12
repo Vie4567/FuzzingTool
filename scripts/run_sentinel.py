@@ -64,7 +64,7 @@ def parser():
     scan.add_argument("--agents", type=int, default=0, help="Số agent nhánh song song (0 = tự tính, tối đa 6)")
     scan.add_argument("--inflight", type=int, default=0,
                       help="Số fetch gối nhau trong một lượt nhánh (0 = tự tính theo RTT, tối đa 16)")
-    scan.add_argument("--max-turns", type=int, default=40)
+    scan.add_argument("--max-turns", type=int, default=0, help="Trần lượt fuzz (0 = tự tính theo budget)")
     scan.add_argument("--batch", type=int, default=100)
     scan.add_argument("--seclists-dir")
     scan.add_argument("--param-endpoints", type=int, default=10, help="Số endpoint dò tham số (0 = tất cả)")
@@ -213,7 +213,7 @@ def cmd_scan(args):
     if bool(args.session) == bool(args.target):
         raise InputValidationError("Give exactly one of --session or --target")
     config = _config(args)
-    if not (1 <= args.batch <= 500 and 1 <= args.max_turns <= 500 and args.llm_calls >= 0
+    if not (1 <= args.batch <= 500 and 0 <= args.max_turns <= 10_000 and args.llm_calls >= 0
             and 0 <= args.max_proxy_switches <= 10 and 0 <= args.inflight <= 16):
         raise InputValidationError("Limits out of range")
     for name in ("har", "auth", "proxy_file", "ca_file"):
@@ -239,7 +239,10 @@ def cmd_scan(args):
         auth_profiles = login_profile_config(args.login_url, fields, token_path=args.login_token_path,
                                              fmt=args.login_format,
                                              refresh_token_path=args.login_refresh_token_path)
+    from src.discovery.lexicon import DEFAULT_SECLISTS
+    tier_dir = args.seclists_dir or (str(DEFAULT_SECLISTS) if DEFAULT_SECLISTS.is_dir() else None)
     params = Params(rollout=args.rollout, agents=args.agents, inflight=args.inflight, max_turns=args.max_turns,
+                    tier_dir=tier_dir,
                     batch=args.batch, seclists_dir=args.seclists_dir, har=args.har, browser=args.browser,
                     wayback=args.wayback, passive=args.passive, value_fuzz=args.value_fuzz,
                     param_endpoints=args.param_endpoints, param_max_requests=args.param_requests)
