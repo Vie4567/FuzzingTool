@@ -4,6 +4,9 @@ S1 grounding -> S2 context -> S3 baseline + lập nhánh -> (S5 parameter: lư�
 endpoint crawl được) -> S4 agent nhánh song song (hàng đợi) -> differential theo
 credential -> S5 parameter (dự phòng, idempotent) -> S6 lesson + graph.
 
+Crawl lại theo hit: path S4 vừa xác minh được tách link/JS/form từ body đã tải rồi crawl tiếp
+(`_feedback_crawl`, trần riêng `feedback_crawl_share`); quan sát mới quay lại vòng fuzz và S5.
+
 S5 chạy sớm (trước S4) có chủ đích: param trên endpoint đã biết là phát hiện giá trị cao
 nhất và độc lập với fuzz, nên không được để mất khi S4 kích WAF làm host chết giữa chừng.
 
@@ -37,6 +40,7 @@ from src.coordinator.runtime import PipelineStopped, current_runtime
 from src.discovery.candidates import Candidate, generate, normalize_path, path_hash
 from src.discovery.fragments import analyze_paths, split_words, template
 from src.discovery.grounding import Grounding, GroundingParams, GroundingResult
+from src.discovery.http_util import header
 from src.discovery.journal import AuditJournal, JournalCorrupt, SessionLock, load_checkpoint
 from src.discovery.lexicon import asset_segments, fuzz_values, generic_paths, generic_tiers, lexicon
 from src.discovery.slots import extract_slots
@@ -44,7 +48,7 @@ from src.discovery.classify import safe_user_regex
 from src.discovery.params import ParameterProber
 from src.discovery import reflect
 from src.tools.parameter_verification import _UNSAFE_PATH
-from src.discovery.verifier import Verifier, parent_dir
+from src.discovery.verifier import HAMMING_MAX, Signature, Verifier, hamming, parent_dir
 from src.engine.authorization import DispatchNotAuthorized, engine_session
 from src.engine.canary import NetworkMonitor
 from src.engine.request_engine import EngineParams, HostUnavailable, RequestEngine
@@ -61,7 +65,7 @@ STOPS = (PipelineStopped, HostUnavailable, DispatchNotAuthorized)
 # Thứ tự ưu tiên reveal auth-sớm: endpoint do operator seed (HAR/spec) đáng tin nhất, rồi mới tới
 # path tự quan sát (robots/sitemap/crawl/html/JS). Dùng khi trần reveal cắt bớt (xem _probe_with_token).
 _SOURCE_RANK = {"har": 0, "spec": 1, "auth_crawl": 2, "robots": 3, "sitemap": 4, "crawl": 5, "html": 6,
-                "javascript": 7}   # auth_crawl: link thấy trong vùng sau login -> đáng thử bằng token
+                "javascript": 7, "feedback_crawl": 8}   # auth_crawl: link thấy trong vùng sau login -> đáng thử bằng token
 
 def _is_dynamic(path):
     return not path.lower().endswith(STATIC_EXT)
@@ -166,6 +170,8 @@ class Params:
     sweep_min_share: float = 0.05    # [CS] chỉ hồi sinh nhánh khi phần fuzz còn >= tỉ lệ này của budget
     plentiful_share: float = 0.25    # [CS] phần fuzz còn >= tỉ lệ này = budget dư: LLM không tự đóng nhánh
     tier_dir: str = None             # thư mục SecLists cho thang wordlist (None -> dùng seclists_dir)
+    feedback_crawl_share: float = 0.05   # [CS] trần crawl lại theo hit = phần của B cho cả run; 0 = tắt
+    feedback_crawl_depth: int = 2        # [CS] độ sâu crawl tính từ trang hit (trang hit = 0)
 
     def __post_init__(self):
         if self.rollout not in ("act", "shadow"):
@@ -188,6 +194,8 @@ class Params:
             raise ValueError("max_turns must be 0..10000 and max_revive 0..10")
         if not (0.0 <= self.sweep_min_share <= 1.0 and 0.0 <= self.plentiful_share <= 1.0):
             raise ValueError("sweep_min_share and plentiful_share must be 0..1")
+        if not (0.0 <= self.feedback_crawl_share <= 0.5 and 1 <= self.feedback_crawl_depth <= 3):
+            raise ValueError("feedback_crawl_share must be 0..0.5 and feedback_crawl_depth 1..3")
         object.__setattr__(self, "weights", tuple(self.weights))
         if len(self.weights) != 4 or any(w < 0 for w in self.weights):
             raise ValueError("weights must be four non-negative numbers")
@@ -221,6 +229,48 @@ class _AuthCrawlExclude:
         if lower.endswith((".js", ".mjs")):
             return path in self.known
         return lower.endswith(STATIC_EXT) or lower.startswith(("/static/", "/media/"))
+
+
+class _FeedbackFetch:
+    """Engine cho Grounding khi crawl lại theo hit. Trang hit đã tải lúc verify được trả lại từ bộ nhớ
+    (`attempted=False`: 0 request). Trang khác đi qua engine ẩn danh của HostRun (journal, budget,
+    rate, scope như mọi request) và chỉ khi: còn trần `feedback_crawl_share`, còn budget fuzz, path
+    chưa từng thử và không nguy hiểm (`_UNSAFE_PATH`). Path gửi đi được đánh dấu `tried` NGAY khi
+    nhận, để vòng fuzz song song không gửi lại."""
+
+    _REFUSED = {"attempted": False, "status_code": None}
+
+    def __init__(self, run):
+        self.run, self.cached, self.fetched = run, {}, []
+
+    def fetch(self, url, method="GET"):
+        run = self.run
+        if url in self.cached:
+            return dict(self.cached.pop(url), attempted=False)
+        path = urlsplit(url).path or "/"
+        with run._state:
+            if (_UNSAFE_PATH.search(path) or path_hash(path) in run.tried or self._known_asset(path)
+                    or run.affordable() <= 0 or run.remaining() <= 6
+                    or run._feedback_spent >= run._feedback_cap()):
+                return dict(self._REFUSED)
+            run._mark(path)
+            run._feedback_spent += 1
+        run.phase.value = "feedback_crawl"
+        result = run.http.fetch(url, method)
+        if result.get("attempted"):
+            self.fetched.append(path)
+        return result
+
+    def _known_asset(self, path):
+        """Không có tri thức mới: file tĩnh không phải JS (css/ảnh/font...), hoặc JS trùng TÊN một bundle
+        đã tải (SPA nối asset tương đối vào route: `/2fa/main.js` = `/main.js`; bench Juice 13/12/2026)."""
+        lower = path.lower()
+        if not lower.endswith((".js", ".mjs")):
+            return lower.endswith(STATIC_EXT) and not lower.endswith((".txt", ".xml"))
+        name = lower.rsplit("/", 1)[-1]
+        grounding = self.run.grounding
+        return grounding is not None and any(p.lower().rsplit("/", 1)[-1] == name
+                                             for p in grounding.fetched if p.lower().endswith((".js", ".mjs")))
 
 
 class _AuthedCrawl:
@@ -346,6 +396,11 @@ class HostRun:
         self._latest_engine = {}   # profile (None = ẩn danh) -> engine mới nhất, cho bằng chứng sự cố
         self._incident_lock, self._react_lock = threading.Lock(), threading.Lock()
         self._dispatch_pool = None
+        # crawl lại theo hit: một Grounding dùng suốt run (giữ trạng thái template Good-Turing),
+        # hàng đợi trang hit, số request đã tiêu (khôi phục từ journal khi resume)
+        self._feedback_crawler, self._feedback_queue, self._feedback_spent = None, [], 0
+        self._feedback_lock = threading.Lock()
+        self._feedback_shapes = []   # Signature các trang HTML đã crawl lại (bỏ trang trùng nội dung)
 
     # ------------------------------------------------------------ lifecycle ----------
     def run(self):
@@ -696,7 +751,7 @@ class HostRun:
         with self._verify:
             verifier.plan([c.path for c in batch])
         sent = hits = 0
-        verdicts = []
+        verdicts, harvest = [], []
         pending, cursor = deque(), 0
 
         def fetch_task(url):
@@ -755,10 +810,119 @@ class HostRun:
                 self.log.debug("verdict", verdict["verdict"], path=candidate.path,
                                status=verdict["status_code"], signals=verdict["signals"],
                                baseline=verdict["baseline"])
+            if self._harvestable(verdict, result, candidate, profile, http):
+                harvest.append((url, result))
             submit_next()   # nạp lượt mới SAU verify, để inflight=1 thật sự tuần tự
         if error is not None:
             raise error
+        self._feedback_crawl(harvest)
         return sent, hits, verdicts
+
+    # ------------------------------------------------------------ crawl lại theo hit -
+    def _feedback_cap(self):
+        return int(self.budget.max_requests * self.params.feedback_crawl_share)
+
+    def _harvestable(self, verdict, result, candidate, profile, http):
+        """Trang ẩn danh 2xx có body (đã tải khi verify) đáng tách link: `verified`, hoặc `inconclusive`
+        mà S1 đúng (khác hẳn trang fallback). Site có soft-404 dạng 200 HTML chỉ cho trang HTML thật
+        đúng S1 (cùng status, cùng Content-Type) nên chỉ lấy `verified` sẽ bỏ đúng loại trang nhiều
+        link nhất. Verdict không đổi: trang chỉ là nguồn link, không thành finding."""
+        if profile is not None or http is not self.http or candidate.origin == "value_fuzz" \
+                or self._feedback_cap() <= 0 or not result.get("body") \
+                or not 200 <= (result.get("status_code") or 0) < 300:
+            return False
+        return verdict["verdict"] == "verified" or (
+            verdict["verdict"] == "inconclusive" and verdict["signals"].get("S1") is True)
+
+    def _feedback_duplicate(self, url, result):
+        """Trang HTML gần trùng (simhash, Hamming <= HAMMING_MAX) một trang đã biết thì không có link
+        mới: SPA trả cùng index.html cho mọi route (`/address/static` = `/`), crawl từ đó chỉ tải lại
+        asset với đường dẫn tương đối sai (bench Juice 13/12/2026: 84 request phí). JSON/JS luôn
+        giữ: tách key/literal không tốn request."""
+        if "html" not in (header(result.get("headers"), "Content-Type") or "").lower():
+            return False
+        sig = Signature.of(result, url)
+        path = urlsplit(url).path or "/"
+        with self._state:
+            known = [s for p, s in self.grounding.signatures.items() if p != path] + self._feedback_shapes
+            duplicate = any(s.status == sig.status and hamming(s.simhash, sig.simhash) <= HAMMING_MAX
+                            for s in known)
+            if not duplicate:
+                self._feedback_shapes.append(sig)
+        return duplicate
+
+    def _feedback_crawl(self, pages):
+        """Path vừa xác minh là nguồn tri thức mới: tách link/JS/form từ body đã tải (0 request), crawl
+        tiếp tối đa `feedback_crawl_depth` cấp dưới trần `feedback_crawl_share` (cả run), rồi nhập
+        quan sát vào grounding (nguồn `feedback_crawl`) để vòng fuzz và S5 dùng. Một agent crawl tại
+        một thời điểm; agent khác chỉ xếp trang vào hàng đợi và đi tiếp, không chờ."""
+        if not pages or self._feedback_cap() <= 0 or self.grounding is None:
+            return
+        with self._state:
+            self._feedback_queue.extend(pages)
+        if not self._feedback_lock.acquire(blocking=False):
+            return
+        try:
+            while not self.budget.stop_reason:
+                with self._state:
+                    batch, self._feedback_queue = self._feedback_queue, []
+                if not batch:
+                    break
+                self._feedback_round(batch)
+        finally:
+            self._feedback_lock.release()
+
+    def _feedback_round(self, batch):
+        if self._feedback_crawler is None:
+            self._feedback_crawler = Grounding(
+                _FeedbackFetch(self), self.target,
+                params=GroundingParams(max_depth=self.params.feedback_crawl_depth, max_pages=500,
+                                       budget_share=self.params.feedback_crawl_share, max_scripts=20),
+                on_event=lambda n, p: self.log.debug("feedback_crawl", n, **p))
+        crawler = self._feedback_crawler
+        adapter, start, spent = crawler.engine, len(crawler.engine.fetched), self._feedback_spent
+        seeds, skipped = [], 0
+        for url, result in batch:
+            if self._feedback_duplicate(url, result):
+                skipped += 1
+                continue
+            adapter.cached[url] = result
+            crawler._seen_urls.discard(url)   # link từng bị từ chối (đang fuzz) nay là hit: xét lại
+            seeds.append(url)
+        if not seeds:
+            self.journal.append("feedback_crawl", {"seeds": [], "skipped_duplicate": skipped, "requests": 0,
+                                                   "spent_total": self._feedback_spent})
+            return
+        try:
+            crawler.run(seeds=seeds, auxiliary=False)
+        except STOPS as exc:
+            self.log.warning("feedback_crawl", "stopped", reason=str(exc.args[0]) if exc.args else type(exc).__name__)
+        finally:
+            adapter.cached.clear()
+        found = crawler.result
+        with self._state:
+            before = set(self.grounding.observations)
+            for path, row in found.observations.items():
+                for evidence in row["evidence"][:1] or [self.target.origin + path]:
+                    self.grounding.observe(path, "feedback_crawl", evidence, next(iter(row["methods"]), None))
+            for path in adapter.fetched[start:]:   # trang ẩn danh thật: số đo như grounding đầu run
+                if path in found.fetched:
+                    self.grounding.fetched.setdefault(path, found.fetched[path])
+                if path in found.signatures:
+                    self.grounding.signatures.setdefault(path, found.signatures[path])
+            for name in found.parameters:
+                self.grounding.add_parameter(name, "feedback_crawl")
+            for path, names in found.endpoint_parameters.items():
+                for name in names:
+                    self.grounding.add_parameter(name, "feedback_crawl", path)
+            self._absorb_grounding()
+            row = {"seeds": [urlsplit(u).path or "/" for u in seeds][:20], "pages": len(adapter.fetched) - start,
+                   "skipped_duplicate": skipped,
+                   "requests": self._feedback_spent - spent, "spent_total": self._feedback_spent,
+                   "cap": self._feedback_cap(), "new_paths": len(set(self.grounding.observations) - before),
+                   "parameters": len(found.parameters)}
+            self.journal.append("feedback_crawl", row)
+        self.log.info("feedback_crawl", "round", **row)
 
     # ------------------------------------------------------------ branches -----------
     def _new_branch(self, prefix, budget=0):
@@ -1761,7 +1925,8 @@ class HostRun:
         `_token_parameters`, để không chiếm ngân sách của vòng fuzz ẩn danh."""
         hit = {p for p, f in self.findings.items() if f["verdict"] in HIT}
         hit |= {p.rstrip("/") + "/" for p in hit} | {p.rstrip("/") or "/" for p in hit}   # /a và /a/
-        sources_ok = {"har", "javascript", "spec", "html", "robots", "sitemap", "crawl", "auth_crawl"}
+        sources_ok = {"har", "javascript", "spec", "html", "robots", "sitemap", "crawl", "auth_crawl",
+                      "feedback_crawl"}
         candidates = [(p, row) for p, row in self.grounding.observations.items()
                       if _is_dynamic(p) and not _UNSAFE_PATH.search(p) and p not in hit
                       and (row["sources"] & sources_ok)]
@@ -2106,6 +2271,9 @@ class HostRun:
                     self.skip_grounding.add(payload["path"])
                 if payload["kind"] == "candidate":
                     self._mark(payload["path"])
+                if payload["kind"] == "feedback_crawl":   # trần crawl theo hit tính cho cả run
+                    self._mark(payload["path"])
+                    self._feedback_spent += 1
                 if payload["kind"] == "parameter":
                     self.parameters_done = True   # pha parameter không chạy lại
             elif kind in ("measured", "released"):

@@ -69,6 +69,8 @@ def parser():
     scan.add_argument("--seclists-dir")
     scan.add_argument("--param-endpoints", type=int, default=10, help="Số endpoint dò tham số (0 = tất cả)")
     scan.add_argument("--param-requests", type=int, default=200, help="Ngân sách dò tham số")
+    scan.add_argument("--feedback-crawl-share", type=float, default=0.05,
+                      help="Trần crawl lại từ path vừa tìm được = phần của --max-requests (0 = tắt, tối đa 0.5)")
     scan.add_argument("--har", help="File HAR của phiên duyệt thủ công")
     scan.add_argument("--browser", action="store_true", help="Chạy JS bằng Chromium (mọi request qua engine)")
     scan.add_argument("--wayback", action="store_true", help="Hỏi web.archive.org (gửi tên host cho bên thứ ba)")
@@ -245,7 +247,8 @@ def cmd_scan(args):
                     tier_dir=tier_dir,
                     batch=args.batch, seclists_dir=args.seclists_dir, har=args.har, browser=args.browser,
                     wayback=args.wayback, passive=args.passive, value_fuzz=args.value_fuzz,
-                    param_endpoints=args.param_endpoints, param_max_requests=args.param_requests)
+                    param_endpoints=args.param_endpoints, param_max_requests=args.param_requests,
+                    feedback_crawl_share=args.feedback_crawl_share)
     if args.check:
         targets = [args.target] if args.target else \
             [r["url"] for r in session.load(args.session, "hosts.json") if r.get("approved") is True]

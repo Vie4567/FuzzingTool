@@ -28,9 +28,11 @@ measured response that does not count against the breaker or AIMD. Slow 500s,
 other 5xx codes, new error pages and transport errors still count as failures,
 and the sentinel SPRT keeps running.
 
-Deliberately NOT done: proxy switching (T-10.3 step 2, P7: without a proxy the
-host stops instead), credentials (F-9), retries (at-most-once: a rate-limited
-request is never resent).
+Proxy switching (T-10.3 step 2) is not done here: every host stop goes through
+`_stop_host`, which first calls the injected `reroute(host, reason)` hook
+(src/sentinel/network.py ProxyRouter.switch); the host stops only when that
+hook is absent or declines. Deliberately NOT done: credentials (F-9), retries
+(at-most-once: a rate-limited request is never resent).
 """
 from collections import Counter, deque
 from dataclasses import dataclass, field
@@ -457,7 +459,7 @@ class RequestEngine:
             if delay > self.params.cooldown_max:
                 self._stop_host(host, state, "retry_after_exceeds_max")
             elif state.cooldown_streak > self.params.max_cooldowns:
-                # T-10.3 step 2 would switch proxy here; v2 has none yet (P7).
+                # T-10.3 step 2: _stop_host tries the reroute hook (proxy switch) first.
                 self._stop_host(host, state, "cooldown_exhausted")
             else:
                 state.cooldown_until = now + delay
