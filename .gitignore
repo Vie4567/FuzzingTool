@@ -31,10 +31,9 @@ proxies.txt
 proxies_http.txt
 proxies_*.txt
 
-# Tài liệu mô tả hệ thống, lab và danh sách proxy: chỉ giữ local
+# Tài liệu mô tả hệ thống, lab và danh sách proxy: chỉ giữ local (docs/ được commit)
 /*.md
 !/README.md
-docs/
 knowledge/README.md
 labs/
 tests/fixtures/proxy_lab_README.md
@@ -47,6 +46,3 @@ CLAUDE.md
 
 # File HAR ghi phiên duyệt thật: chỉ giữ local
 *.har
-
-# Bộ test: chỉ giữ local
-tests/

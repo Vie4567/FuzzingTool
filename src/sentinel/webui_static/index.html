@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sentinel — Bảng điều khiển dò quét</title>
+<style>
+:root{
+  --bg:#0d1117;--panel:#151b23;--panel-2:#1b222c;--line:#2a3340;--text:#e6edf3;--muted:#8b98a8;--dim:#5d6b7c;
+  --accent:#4f8cff;--accent-2:#3b6fd8;--ok:#3fb950;--warn:#d29922;--err:#f85149;--info:#58a6ff;--violet:#a371f7;--teal:#2bb6a8;
+  --radius:10px;--mono:ui-monospace,SFMono-Regular,"Cascadia Code",Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif}
+button,input,select{font:inherit;color:inherit}
+.mono{font-family:var(--mono)}
+.muted{color:var(--muted)} .dim{color:var(--dim)}
+
+/* ---------- top bar ---------- */
+header{display:flex;align-items:center;gap:16px;padding:10px 20px;border-bottom:1px solid var(--line);background:#0b0f15;position:sticky;top:0;z-index:5}
+.brand{display:flex;align-items:center;gap:10px;font-weight:650;font-size:16px;letter-spacing:.2px}
+.brand .logo{width:26px;height:26px;border-radius:7px;background:linear-gradient(135deg,var(--accent),var(--violet));display:grid;place-items:center;font-size:14px;color:#fff}
+.brand small{font-weight:400;color:var(--muted);font-size:12px}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:3px 11px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line);background:var(--panel)}
+.pill .dot{width:8px;height:8px;border-radius:50%;background:var(--dim)}
+.pill.running .dot{background:var(--info);box-shadow:0 0 0 0 rgba(88,166,255,.6);animation:pulse 1.4s infinite}
+.pill.finished .dot{background:var(--ok)} .pill.partial .dot{background:var(--warn)}
+.pill.failed .dot{background:var(--err)} .pill.stopped .dot{background:var(--warn)}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(88,166,255,.6)}70%{box-shadow:0 0 0 8px rgba(88,166,255,0)}100%{box-shadow:0 0 0 0 rgba(88,166,255,0)}}
+.head-target{font-family:var(--mono);color:var(--muted);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:40vw}
+.spacer{flex:1}
+.conn{font-size:12px;color:var(--dim)} .conn.off{color:var(--err)}
+
+/* ---------- layout ---------- */
+.layout{display:grid;grid-template-columns:340px minmax(0,1fr);gap:16px;padding:16px 20px;align-items:start}
+@media (max-width:1050px){.layout{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius)}
+.card-h{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line);font-weight:600;font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted)}
+.card-b{padding:16px}
+main{display:flex;flex-direction:column;gap:16px;min-width:0}
+aside{position:sticky;top:64px}
+
+/* ---------- form ---------- */
+label.f{display:block;font-size:12px;color:var(--muted);margin:0 0 6px}
+.input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 11px;outline:none;transition:border-color .15s}
+.input:focus{border-color:var(--accent)}
+.input.big{font-family:var(--mono);font-size:14px;padding:11px 12px}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.field{margin-bottom:12px}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:3px;gap:3px}
+.seg button{background:none;border:0;border-radius:6px;padding:6px 4px;cursor:pointer;color:var(--muted);font-size:12.5px}
+.seg button.on{background:var(--panel-2);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+.seg button small{display:block;font-size:10.5px;color:var(--dim)}
+details.adv{border:1px solid var(--line);border-radius:8px;margin:12px 0;background:var(--panel-2)}
+details.adv summary{cursor:pointer;padding:9px 12px;font-size:13px;color:var(--muted);list-style:none}
+details.adv summary::before{content:"▸ ";} details.adv[open] summary::before{content:"▾ "}
+details.adv .inner{padding:4px 12px 12px}
+.check{display:flex;gap:9px;align-items:flex-start;font-size:13px;margin:8px 0;cursor:pointer}
+.check input{margin-top:3px;accent-color:var(--accent)}
+.check small{display:block;color:var(--dim);font-size:11.5px}
+.btns{display:flex;gap:10px;margin-top:14px}
+.btn{flex:1;border:1px solid var(--line);background:var(--panel-2);border-radius:8px;padding:10px 12px;font-weight:600;cursor:pointer;transition:filter .15s,opacity .15s}
+.btn:hover{filter:brightness(1.15)}
+.btn.primary{background:var(--accent);border-color:var(--accent-2);color:#fff}
+.btn.danger{background:rgba(248,81,73,.12);border-color:rgba(248,81,73,.5);color:#ffb1ab}
+.btn:disabled{opacity:.45;cursor:not-allowed;filter:none}
+.btn.sm{flex:none;padding:5px 10px;font-size:12px;font-weight:500}
+.form-err{display:none;margin-top:12px;padding:9px 11px;border-radius:8px;background:rgba(248,81,73,.1);border:1px solid rgba(248,81,73,.45);color:#ffb1ab;font-size:13px}
+.session-path{margin-top:12px;font-size:11.5px;color:var(--dim);word-break:break-all}
+
+/* ---------- pipeline stepper ---------- */
+.stepper{display:flex;gap:0;padding:18px 16px 14px;overflow-x:auto}
+.step{flex:1;min-width:82px;display:flex;flex-direction:column;align-items:center;position:relative;text-align:center}
+.step:not(:last-child)::after{content:"";position:absolute;top:13px;left:calc(50% + 16px);right:calc(-50% + 16px);height:2px;background:var(--line)}
+.step.done:not(:last-child)::after{background:var(--ok)}
+.step .ic{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;border:2px solid var(--line);background:var(--bg);font-size:12px;color:var(--dim);z-index:1}
+.step.done .ic{border-color:var(--ok);background:rgba(63,185,80,.15);color:var(--ok)}
+.step.active .ic{border-color:var(--info);color:var(--info)}
+.step.active .ic::before{content:"";width:14px;height:14px;border:2px solid var(--info);border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
+.step.fail .ic{border-color:var(--err);color:var(--err)}
+.step .lb{margin-top:7px;font-size:12px;color:var(--muted)}
+.step.active .lb{color:var(--text);font-weight:600}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+.activity{display:flex;gap:14px;align-items:center;padding:14px 16px}
+.activity .big{font-size:15.5px;font-weight:550}
+.activity .sub{font-size:12.5px;color:var(--muted);margin-top:2px}
+.spinner{width:22px;height:22px;flex:none;border:3px solid var(--line);border-top-color:var(--info);border-radius:50%;animation:spin .8s linear infinite}
+.spinner.idle{animation:none;border-top-color:var(--line)}
+.spinner.ok{animation:none;border-color:var(--ok)}
+.spinner.bad{animation:none;border-color:var(--err)}
+.ticker{border-top:1px solid var(--line);padding:8px 16px;max-height:118px;overflow:hidden;font-family:var(--mono);font-size:12px}
+.ticker div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted);padding:1px 0}
+.ticker div:first-child{color:var(--text)}
+
+/* ---------- stats ---------- */
+.stats{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}
+@media (max-width:1300px){.stats{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px}
+.stat .k{font-size:11.5px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted)}
+.stat .v{font-size:24px;font-weight:650;margin-top:4px;font-variant-numeric:tabular-nums}
+.stat .v small{font-size:13px;color:var(--dim);font-weight:500}
+.stat .bar{height:5px;background:var(--bg);border-radius:4px;margin-top:8px;overflow:hidden}
+.stat .bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--violet));transition:width .4s}
+.stat.ok .v{color:var(--ok)} .stat.warn .v{color:var(--warn)} .stat.err .v{color:var(--err)} .stat.vi .v{color:var(--violet)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-size:12px;padding:2px 9px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line);color:var(--text)}
+.chip b{color:var(--muted);font-weight:500;margin-left:4px}
+
+/* ---------- tabs ---------- */
+.tabs{display:flex;gap:2px;padding:0 10px;border-bottom:1px solid var(--line);overflow-x:auto}
+.tab{background:none;border:0;padding:12px 14px;cursor:pointer;color:var(--muted);border-bottom:2px solid transparent;white-space:nowrap;font-weight:550}
+.tab.on{color:var(--text);border-bottom-color:var(--accent)}
+.tab .n{margin-left:6px;font-size:11px;padding:1px 7px;border-radius:999px;background:var(--panel-2);color:var(--muted)}
+.tab .n.err{background:rgba(248,81,73,.18);color:#ffb1ab}
+.pane{display:none} .pane.on{display:block}
+.toolbar{display:flex;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.toolbar .input{width:auto;flex:1;min-width:180px;padding:6px 10px}
+.filter{background:var(--panel-2);border:1px solid var(--line);border-radius:999px;padding:4px 11px;font-size:12px;cursor:pointer;color:var(--muted)}
+.filter.on{border-color:var(--accent);color:var(--text);background:rgba(79,140,255,.12)}
+.tablewrap{max-height:520px;overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{position:sticky;top:0;background:var(--panel);text-align:left;font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);padding:9px 12px;border-bottom:1px solid var(--line);z-index:1}
+td{padding:7px 12px;border-bottom:1px solid #1f2731;vertical-align:top}
+tr:hover td{background:#18202a}
+td.path{font-family:var(--mono);word-break:break-all}
+.badge{display:inline-block;font-size:11px;font-weight:650;padding:2px 8px;border-radius:5px;white-space:nowrap;letter-spacing:.2px}
+.b-ok{background:rgba(63,185,80,.15);color:#56d364} .b-auth{background:rgba(210,153,34,.16);color:#e3b341}
+.b-block{background:rgba(248,81,73,.14);color:#ff7b72} .b-param{background:rgba(163,113,247,.16);color:#c297ff}
+.b-info{background:rgba(88,166,255,.14);color:#79c0ff} .b-mut{background:var(--panel-2);color:var(--muted)}
+.st{font-family:var(--mono);font-weight:600}
+.s2{color:#56d364}.s3{color:#79c0ff}.s4{color:#e3b341}.s5{color:#ff7b72}.s0{color:var(--dim)}
+.sig{font-size:11.5px;color:var(--muted)}
+.empty{padding:34px 16px;text-align:center;color:var(--dim)}
+.empty .em{font-size:26px;margin-bottom:6px}
+.log td{font-family:var(--mono);font-size:12px;padding:4px 12px}
+.lv{font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:4px}
+.lv-debug{color:var(--dim)} .lv-info{color:var(--info)} .lv-warning{color:var(--warn);background:rgba(210,153,34,.12)} .lv-error{color:var(--err);background:rgba(248,81,73,.12)}
+.err-item{border:1px solid var(--line);border-left:3px solid var(--err);border-radius:8px;margin:10px 14px;padding:10px 12px;background:var(--panel-2)}
+.err-item.warning{border-left-color:var(--warn)}
+.err-item .t{display:flex;gap:10px;align-items:center;font-size:12px;color:var(--muted)}
+.err-item .m{margin-top:4px;font-size:13.5px;word-break:break-word}
+.err-item pre{margin:8px 0 0;max-height:240px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px;font-size:11.5px;white-space:pre-wrap}
+.err-item details summary{cursor:pointer;font-size:12px;color:var(--muted);margin-top:6px}
+.report{padding:16px}
+.kv{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;margin-bottom:18px}
+.kv div{background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.kv span{display:block;font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+.kv b{display:block;margin-top:3px;font-weight:600;word-break:break-word}
+h3.sec{font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin:20px 0 8px}
+ul.plain{margin:0;padding-left:18px;font-family:var(--mono);font-size:12.5px}
+ul.plain li{padding:2px 0;word-break:break-all}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><div class="logo">◆</div>Sentinel <small>Adaptive web discovery</small></div>
+  <span id="pill" class="pill"><span class="dot"></span><span id="pillText">Sẵn sàng</span></span>
+  <span id="headTarget" class="head-target"></span>
+  <span class="spacer"></span>
+  <span id="elapsed" class="mono muted"></span>
+  <span id="conn" class="conn">● đã kết nối</span>
+</header>
+
+<div class="layout">
+  <!-- ================= FORM ================= -->
+  <aside>
+    <form id="form" class="card" autocomplete="off">
+      <div class="card-h">⚙ Cấu hình quét</div>
+      <div class="card-b">
+        <div class="field">
+          <label class="f" for="target">Target URL</label>
+          <input id="target" class="input big" placeholder="https://app.example.com/" required>
+        </div>
+        <div class="field">
+          <label class="f">Mức độ</label>
+          <div class="seg" id="preset">
+            <button type="button" data-p="quick">Nhanh<small>300 req</small></button>
+            <button type="button" data-p="normal" class="on">Tiêu chuẩn<small>1000 req</small></button>
+            <button type="button" data-p="deep">Sâu<small>3000 req</small></button>
+          </div>
+        </div>
+        <details class="adv">
+          <summary>Tuỳ chọn nâng cao</summary>
+          <div class="inner">
+            <div class="row2 field">
+              <div><label class="f" for="max_requests">Ngân sách request</label><input id="max_requests" class="input" type="number" min="1" max="1000000" value="1000"></div>
+              <div><label class="f" for="rate">Rate (req/s, ≤ 50)</label><input id="rate" class="input" type="number" min="0.1" max="50" step="0.1" value="5"></div>
+            </div>
+            <div class="row2 field">
+              <div><label class="f" for="timeout">Timeout (giây)</label><input id="timeout" class="input" type="number" min="1" max="120" value="10"></div>
+              <div><label class="f" for="duration">Deadline (giây)</label><input id="duration" class="input" type="number" min="10" max="86400" value="1800"></div>
+            </div>
+            <div class="field"><label class="f" for="max_turns">Số lượt fuzz tối đa</label><input id="max_turns" class="input" type="number" min="1" max="500" value="40"></div>
+            <div class="field"><label class="f" for="auth_file">File auth profile (tuỳ chọn)</label><input id="auth_file" class="input mono" placeholder="D:\...\auth.json"></div>
+            <div class="field"><label class="f" for="har_file">File HAR (tuỳ chọn)</label><input id="har_file" class="input mono" placeholder="D:\...\phien.har"></div>
+            <label class="check"><input type="checkbox" id="lab"><span>Target là lab loopback / mạng riêng<small>Thêm cờ --lab host:port cho đúng target này</small></span></label>
+            <label class="check"><input type="checkbox" id="llm"><span>Bật LLM planner<small>Cần cấu hình .env; tắt = chạy tất định</small></span></label>
+            <label class="check"><input type="checkbox" id="graph"><span>Ghi bài học vào knowledge graph<small>knowledge_store/ — tắt = --no-graph</small></span></label>
+          </div>
+        </details>
+        <div class="btns">
+          <button id="startBtn" class="btn primary" type="submit">▶ Bắt đầu quét</button>
+          <button id="stopBtn" class="btn danger" type="button" disabled>■ Dừng</button>
+        </div>
+        <div id="formErr" class="form-err"></div>
+        <div id="sessionPath" class="session-path"></div>
+      </div>
+    </form>
+  </aside>
+
+  <!-- ================= MAIN ================= -->
+  <main>
+    <section class="card">
+      <div class="stepper" id="stepper"></div>
+      <div class="activity">
+        <div id="spin" class="spinner idle"></div>
+        <div style="min-width:0">
+          <div id="actMain" class="big">Chưa chạy — nhập target và bấm “Bắt đầu quét”.</div>
+          <div id="actSub" class="sub"></div>
+        </div>
+      </div>
+      <div class="ticker" id="ticker"></div>
+    </section>
+
+    <section class="stats">
+      <div class="stat"><div class="k">Request</div><div class="v" id="sReq">0 <small>/ 0</small></div><div class="bar"><i id="sReqBar"></i></div></div>
+      <div class="stat"><div class="k">Tốc độ</div><div class="v" id="sRps">0 <small>req/s</small></div></div>
+      <div class="stat ok"><div class="k">Endpoint xác minh</div><div class="v" id="sVer">0</div></div>
+      <div class="stat warn"><div class="k">Cần quyền / chặn</div><div class="v" id="sAuth">0</div></div>
+      <div class="stat vi"><div class="k">Tham số</div><div class="v" id="sPar">0</div></div>
+      <div class="stat err"><div class="k">Lỗi / cảnh báo</div><div class="v" id="sErr">0 <small>/ 0</small></div></div>
+    </section>
+
+    <section class="card" id="techCard" style="display:none">
+      <div class="card-b" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+        <span class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.6px">Công nghệ</span>
+        <div class="chips" id="techChips"></div>
+        <span class="spacer"></span>
+        <span class="muted" id="ctxInfo" style="font-size:12.5px"></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="tabs">
+        <button class="tab on" data-tab="results">Kết quả<span class="n" id="nRes">0</span></button>
+        <button class="tab" data-tab="feed">Luồng request<span class="n" id="nFeed">0</span></button>
+        <button class="tab" data-tab="branches">Nhánh fuzz<span class="n" id="nBr">0</span></button>
+        <button class="tab" data-tab="logs">Nhật ký<span class="n" id="nLog">0</span></button>
+        <button class="tab" data-tab="errors">Lỗi<span class="n" id="nErr">0</span></button>
+        <button class="tab" data-tab="report">Báo cáo</button>
+      </div>
+
+      <div class="pane on" id="pane-results">
+        <div class="toolbar">
+          <input class="input" id="resSearch" placeholder="Lọc theo path…">
+          <span class="filter on" data-f="all">Tất cả</span>
+          <span class="filter" data-f="verified">Xác minh</span>
+          <span class="filter" data-f="auth">Cần quyền</span>
+          <span class="filter" data-f="blocked">Bị chặn</span>
+          <span class="filter" data-f="param">Tham số</span>
+          <button class="btn sm" id="copyRes" type="button">Sao chép danh sách</button>
+        </div>
+        <div class="tablewrap"><table>
+          <thead><tr><th style="width:130px">Loại</th><th>Path / Endpoint</th><th style="width:70px">Status</th><th style="width:150px">Nguồn</th><th>Tín hiệu</th></tr></thead>
+          <tbody id="resBody"></tbody>
+        </table><div class="empty" id="resEmpty"><div class="em">🔎</div>Chưa có phát hiện nào.</div></div>
+      </div>
+
+      <div class="pane" id="pane-feed">
+        <div class="toolbar">
+          <input class="input" id="feedSearch" placeholder="Lọc path…">
+          <span class="filter" id="feedHits">Chỉ hiện 2xx/3xx/401/403</span>
+          <span class="muted" style="font-size:12px">hiển thị 500 request gần nhất</span>
+        </div>
+        <div class="tablewrap"><table>
+          <thead><tr><th style="width:60px">#</th><th style="width:110px">Pha</th><th style="width:70px">Status</th><th>Path</th><th style="width:140px">Ghi chú</th></tr></thead>
+          <tbody id="feedBody"></tbody>
+        </table><div class="empty" id="feedEmpty"><div class="em">📡</div>Chưa có request nào.</div></div>
+      </div>
+
+      <div class="pane" id="pane-branches">
+        <div class="tablewrap"><table>
+          <thead><tr><th>Nhánh</th><th style="width:110px">Trạng thái</th><th style="width:90px">Lượt</th><th style="width:110px">Request</th><th style="width:80px">Hit</th><th>Ghi chú</th></tr></thead>
+          <tbody id="brBody"></tbody>
+        </table><div class="empty" id="brEmpty"><div class="em">🌿</div>Chưa mở nhánh fuzz nào.</div></div>
+      </div>
+
+      <div class="pane" id="pane-logs">
+        <div class="toolbar">
+          <input class="input" id="logSearch" placeholder="Tìm trong nhật ký…">
+          <select id="logLevel" class="input" style="flex:none;width:150px">
+            <option value="debug">Mọi mức</option><option value="info" selected>Info trở lên</option>
+            <option value="warning">Cảnh báo trở lên</option><option value="error">Chỉ lỗi</option>
+          </select>
+          <label class="check" style="margin:0"><input type="checkbox" id="logFollow" checked>Tự cuộn</label>
+        </div>
+        <div class="tablewrap" id="logWrap"><table class="log">
+          <tbody id="logBody"></tbody>
+        </table><div class="empty" id="logEmpty"><div class="em">📜</div>Nhật ký trống.</div></div>
+      </div>
+
+      <div class="pane" id="pane-errors">
+        <div id="errList"></div>
+        <div class="empty" id="errEmpty"><div class="em">✅</div>Không có lỗi hay cảnh báo.</div>
+      </div>
+
+      <div class="pane" id="pane-report">
+        <div class="report" id="report"><div class="empty"><div class="em">📄</div>Báo cáo sẽ hiện khi lượt quét kết thúc.</div></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+"use strict";
+const TOKEN = "__SENTINEL_TOKEN__";
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = (n) => Number(n || 0).toLocaleString("vi-VN");
+
+const STEPS = [
+  ["guard", "Cấp quyền"], ["ground", "Thu thập"], ["auth", "Xác thực"], ["context", "Ngữ cảnh"],
+  ["baseline", "Baseline"], ["plan", "Kế hoạch"], ["params", "Tham số"], ["fuzz", "Fuzz"], ["wrap", "Tổng kết"],
+];
+const PRESETS = {quick: {max_requests: 300, rate: 5, max_turns: 15}, normal: {max_requests: 1000, rate: 5, max_turns: 40},
+                 deep: {max_requests: 3000, rate: 10, max_turns: 100}};
+const STATE_TEXT = {idle: "Sẵn sàng", starting: "Đang khởi động", running: "Đang quét", finished: "Hoàn tất",
+                    partial: "Xong một phần", failed: "Thất bại", stopped: "Đã dừng"};
+const LEVELS = {debug: 10, info: 20, warning: 30, error: 40};
+const VERDICT = {   // [nhãn, màu, nhóm lọc]; endpoint mở bằng token cũng là endpoint đã xác minh
+  verified: ["Xác minh", "b-ok", "verified"], auth_required: ["Cần quyền", "b-auth", "auth"],
+  blocked: ["Bị chặn 403", "b-block", "blocked"], auth_unlocked: ["Xác minh (có token)", "b-ok", "verified"],
+  auth_probe: ["Xác minh (có token)", "b-ok", "verified"], auth_crawl: ["Xác minh (có token)", "b-ok", "verified"],
+  parameter: ["Tham số", "b-param", "param"], value_reachable: ["Tham số", "b-param", "param"],
+  crawl_confirmed: ["Xác minh", "b-ok", "verified"],
+};
+const SOURCE = {grounding: "Thu thập trang/JS", combiner: "Tổ hợp từ path đã biết", seclists: "Wordlist chung",
+                tech_list: "Wordlist theo công nghệ", feedback: "Mở rộng từ kết quả", llm_axis: "Gợi ý LLM",
+                auth_probe: "Thử lại bằng token", auth_crawl: "Crawl sau đăng nhập", auth_param: "Dò bằng token",
+                feedback_crawl: "Crawl theo kết quả", baseline: "Kiểm tra ban đầu"};
+const STOP = {"": "Hoàn tất", budget_reserve: "Đã dùng hết ngân sách request", http_request_budget: "Đã dùng hết ngân sách request",
+              pipeline_deadline: "Hết thời gian cho phép", max_duration: "Hết thời gian cho phép",
+              host_unreachable: "Target không phản hồi", http_429: "Target giới hạn tốc độ (429)",
+              http_401: "Target từ chối (401)", http_403: "Target chặn (403)", retry_after: "Target yêu cầu chờ (Retry-After)"};
+const stopText = (s) => STOP[s || ""] || (String(s).startsWith("stopped_") ? "Dừng an toàn: " + String(s).slice(8) : s);
+const sourceText = (s) => SOURCE[s] || s || "";
+function sigText(sig) {
+  if (!sig || typeof sig !== "object") return "";
+  if ("differs_from_control" in sig) return sig.reflects_value ? "Phản hồi khác + phản chiếu giá trị" : "Phản hồi khác bản đối chứng";
+  const vals = Object.values(sig).filter((v) => v !== null);
+  return vals.length ? `${vals.filter(Boolean).length}/${vals.length} tín hiệu khớp` : "";
+}
+
+let S;
+function reset() {
+  S = {state: "idle", target: "", started: null, ended: null, budget: 0, requests: 0, step: -1, fail: false,
+       findings: new Map(), feed: [], feedN: 0, logs: [], errors: [], warnings: 0, branches: new Map(),
+       tech: {}, ticker: [], reqTimes: [], report: null, session: null};
+  $("resBody").innerHTML = $("feedBody").innerHTML = $("logBody").innerHTML = $("brBody").innerHTML = "";
+  $("errList").innerHTML = "";
+  $("report").innerHTML = '<div class="empty"><div class="em">📄</div>Báo cáo sẽ hiện khi lượt quét kết thúc.</div>';
+  $("ticker").innerHTML = ""; $("techChips").innerHTML = ""; $("techCard").style.display = "none"; $("ctxInfo").textContent = "";
+  $("sessionPath").textContent = "";
+  renderSteps(); renderStats(); renderCounts();
+  setActivity("Chưa chạy — nhập target và bấm “Bắt đầu quét”.", "", "idle");
+}
+
+/* ------------------------------------------------------------------ rendering */
+function renderSteps() {
+  $("stepper").innerHTML = STEPS.map(([, label], i) => {
+    let cls = "";
+    if (S.state === "finished" || S.state === "partial") cls = "done";
+    else if (i < S.step) cls = "done";
+    else if (i === S.step) cls = S.fail ? "fail" : (S.state === "running" || S.state === "starting" ? "active" : "done");
+    const icon = cls === "done" ? "✓" : cls === "fail" ? "✕" : cls === "active" ? "" : i + 1;
+    return `<div class="step ${cls}"><div class="ic">${icon}</div><div class="lb">${label}</div></div>`;
+  }).join("");
+}
+function setStep(i) { if (i > S.step) { S.step = i; renderSteps(); } }
+
+function setActivity(main, sub, mode) {
+  $("actMain").textContent = main;
+  $("actSub").textContent = sub || "";
+  $("spin").className = "spinner " + (mode || "");
+}
+function pushTicker(text) {
+  S.ticker.unshift(text); S.ticker.length = Math.min(S.ticker.length, 6);
+  $("ticker").innerHTML = S.ticker.map((t) => `<div>${esc(t)}</div>`).join("");
+}
+
+function counts() {
+  let ver = 0, auth = 0, par = 0;
+  for (const f of S.findings.values()) {
+    const g = (VERDICT[f.kind] || [])[2];
+    if (g === "verified") ver++; else if (g === "auth" || g === "blocked") auth++; else if (g === "param") par++;
+  }
+  return {ver, auth, par};
+}
+function renderStats() {
+  const c = counts();
+  $("sReq").innerHTML = `${fmt(S.requests)} <small>/ ${fmt(S.budget)}</small>`;
+  $("sReqBar").style.width = S.budget ? Math.min(100, 100 * S.requests / S.budget) + "%" : "0";
+  const now = Date.now(); S.reqTimes = S.reqTimes.filter((t) => now - t < 5000);
+  $("sRps").innerHTML = `${(S.reqTimes.length / 5).toFixed(1)} <small>req/s</small>`;
+  $("sVer").textContent = fmt(c.ver); $("sAuth").textContent = fmt(c.auth); $("sPar").textContent = fmt(c.par);
+  const errs = S.errors.filter((e) => e.level === "error").length;
+  $("sErr").innerHTML = `${fmt(errs)} <small>/ ${fmt(S.errors.length - errs)}</small>`;
+}
+function renderCounts() {
+  $("nRes").textContent = S.findings.size; $("nFeed").textContent = S.feedN; $("nBr").textContent = S.branches.size;
+  $("nLog").textContent = S.logs.length; $("nErr").textContent = S.errors.length;
+  $("nErr").className = "n" + (S.errors.some((e) => e.level === "error") ? " err" : "");
+}
+
+function setState(state) {
+  S.state = state;
+  const pill = $("pill"); pill.className = "pill " + state; $("pillText").textContent = STATE_TEXT[state] || state;
+  const busy = state === "running" || state === "starting";
+  $("startBtn").disabled = busy; $("stopBtn").disabled = !busy;
+  if (!busy && S.started && !S.ended) S.ended = Date.now();
+  if (state === "failed") S.fail = true;
+  if (state === "finished") setActivity("Hoàn tất lượt quét.", "Xem tab Kết quả và Báo cáo.", "ok");
+  else if (state === "partial") setActivity("Lượt quét xong một phần.", "Một số host bị từ chối hoặc lỗi — xem tab Lỗi.", "bad");
+  else if (state === "failed") setActivity("Lượt quét thất bại.", "Xem chi tiết trong tab Lỗi.", "bad");
+  else if (state === "stopped") setActivity("Đã dừng theo yêu cầu.", "Journal được giữ lại — có thể resume bằng CLI: scan --session <thư mục phiên>.", "bad");
+  renderSteps();
+}
+
+/* ------------------------------------------------------------------ results */
+function addFinding(kind, path, info) {
+  if (!path) return;
+  const key = kind + " " + path;
+  const prev = S.findings.get(key) || {};
+  S.findings.set(key, Object.assign(prev, {kind, path}, info));
+  renderResults();
+}
+let resFilter = "all";
+function renderResults() {
+  const q = $("resSearch").value.toLowerCase();
+  const rows = [...S.findings.values()].filter((f) => {
+    const g = (VERDICT[f.kind] || [, , "other"])[2];
+    return (resFilter === "all" || g === resFilter) && (!q || f.path.toLowerCase().includes(q));
+  });
+  $("resBody").innerHTML = rows.map((f) => {
+    const [label, cls] = VERDICT[f.kind] || [f.kind, "b-mut"];
+    return `<tr><td><span class="badge ${cls}">${esc(label)}</span></td><td class="path">${esc(f.path)}</td>`
+      + `<td>${statusCell(f.status)}</td><td class="sig">${esc(sourceText(f.source))}</td><td class="sig">${esc(sigText(f.signals))}</td></tr>`;
+  }).join("");
+  $("resEmpty").style.display = rows.length ? "none" : "block";
+  renderStats(); renderCounts();
+}
+function statusCell(s) {
+  if (s === undefined || s === null || s === "") return '<span class="st s0">—</span>';
+  const c = String(s)[0];
+  return `<span class="st s${"2345".includes(c) ? c : 0}">${esc(s)}</span>`;
+}
+
+/* ------------------------------------------------------------------ request feed */
+const PHASE_LABEL = {grounding: "Thu thập", browser: "Trình duyệt", candidate: "Fuzz", parameter: "Tham số",
+                     auth_probe: "Xác thực", auth_crawl: "Crawl login", value_fuzz: "Fuzz giá trị",
+                     crawl_check: "Kiểm crawl", baseline: "Baseline", verify: "Xác minh",
+                     feedback_crawl: "Crawl theo hit"};
+function feedVisible(r) {
+  const q = $("feedSearch").value.toLowerCase();
+  if (q && !String(r.path).toLowerCase().includes(q)) return false;
+  if ($("feedHits").classList.contains("on")) {
+    const s = Number(r.status); return (s >= 200 && s < 400) || s === 401 || s === 403;
+  }
+  return true;
+}
+function feedRow(r) {
+  return `<tr><td class="dim mono">${r.n}</td><td><span class="badge b-mut">${esc(PHASE_LABEL[r.what] || r.what || "?")}</span></td>`
+    + `<td>${statusCell(r.status)}</td><td class="path">${esc(r.path)}</td><td class="sig">${esc(r.attempted === false ? "Không gửi (đã dừng)" : (r.outcome && r.outcome !== "response" ? r.outcome : ""))}</td></tr>`;
+}
+function addRequest(e) {
+  S.feedN++;
+  const r = {n: S.feedN, what: e.what, path: e.path, status: e.status, outcome: e.outcome, attempted: e.attempted};
+  S.feed.push(r); if (S.feed.length > 500) S.feed.shift();
+  S.reqTimes.push(Date.now());
+  pushTicker(`${r.status ?? "—"}  ${PHASE_LABEL[r.what] || r.what || ""}  ${r.path}`);
+  if (feedVisible(r)) {
+    const body = $("feedBody"); body.insertAdjacentHTML("afterbegin", feedRow(r));
+    while (body.rows.length > 500) body.deleteRow(-1);
+  }
+  $("feedEmpty").style.display = "none";
+  stepFromRequest(e.what);
+}
+function renderFeed() {
+  $("feedBody").innerHTML = S.feed.filter(feedVisible).reverse().map(feedRow).join("");
+  $("feedEmpty").style.display = S.feed.length ? "none" : "block";
+}
+function stepFromRequest(what) {
+  const i = {grounding: 1, browser: 1, auth_probe: 2, auth_crawl: 2, baseline: 4, value_fuzz: 5, parameter: 6,
+             crawl_check: 6, candidate: 7, feedback_crawl: 7}[what];
+  if (i !== undefined) setStep(i);
+}
+
+/* ------------------------------------------------------------------ branches */
+function branch(prefix) {
+  if (!S.branches.has(prefix)) S.branches.set(prefix, {prefix, status: "open", turns: 0, sent: 0, hits: 0, note: "", budget: null});
+  return S.branches.get(prefix);
+}
+function renderBranches() {
+  const rows = [...S.branches.values()];
+  $("brBody").innerHTML = rows.map((b) => `<tr><td class="path">${esc(b.prefix || "/")}</td>`
+    + `<td><span class="badge ${b.status === "open" ? "b-info" : "b-mut"}">${b.status === "open" ? "Đang mở" : "Đã đóng"}</span></td>`
+    + `<td class="mono">${b.turns}</td><td class="mono">${fmt(b.sent)}${b.budget ? ` <span class="dim">/ ${fmt(b.budget)}</span>` : ""}</td>`
+    + `<td class="mono ${b.hits ? "s2" : ""}">${b.hits}</td><td class="sig">${esc(b.note)}</td></tr>`).join("");
+  $("brEmpty").style.display = rows.length ? "none" : "block";
+  renderCounts();
+}
+
+/* ------------------------------------------------------------------ errors */
+function addError(level, source, message, detail, t) {
+  S.errors.push({level, source, message});
+  const div = document.createElement("div");
+  div.className = "err-item " + level;
+  const when = t ? new Date(t).toLocaleTimeString("vi-VN") : new Date().toLocaleTimeString("vi-VN");
+  div.innerHTML = `<div class="t"><span class="lv lv-${level}">${level.toUpperCase()}</span><span class="mono">${esc(source)}</span><span>${when}</span></div>`
+    + `<div class="m">${esc(message)}</div>`
+    + (detail ? `<details><summary>Chi tiết</summary><pre>${esc(detail)}</pre></details>` : "");
+  $("errList").prepend(div);
+  $("errEmpty").style.display = "none";
+  renderStats(); renderCounts();
+}
+
+/* ------------------------------------------------------------------ log humanizer */
+const D = (d, k, dflt = "?") => (d && d[k] !== undefined && d[k] !== null ? d[k] : dflt);
+function human(row) {
+  const d = row.data || {}, key = row.component + "." + row.event;
+  switch (key) {
+    case "guard.host_allowed": return `Đã cấp quyền quét ${D(d, "target")}:${D(d, "port")} — IP ghim ${D(d, "pinned")} (${D(d, "mode")})`;
+    case "guard.host_refused": return `Host bị từ chối: ${D(d, "reason")}`;
+    case "session.start": return `Bắt đầu phiên — ngân sách ${fmt(d.budget)} request${d.llm ? ", có LLM" : ", chế độ tất định"}`;
+    case "session.resume": return `Tiếp tục phiên cũ (đã dùng ${fmt(d.spent)} request)`;
+    case "session.end": return `Kết thúc: ${stopText(d.stop_reason)} — ${fmt(d.requests)} request, ${fmt(d.verified)} endpoint xác minh`;
+    case "session.aborted": return `Phiên bị huỷ ở pha ${D(d, "phase")}`;
+    case "session.host_failed": return `Host lỗi: ${D(d, "target")}`;
+    case "grounding.done": return `Thu thập xong: ${fmt(d.observed)} path quan sát, ${fmt(d.fetched)} trang tải, ${fmt(d.parameters)} tham số`;
+    case "grounding.empty": return "Target không trả trang nào dùng được";
+    case "grounding.template_closed": return `Gộp template ${D(d, "template")} (${D(d, "instances")} trang)`;
+    case "grounding.api_reroot": return `Tìm thấy ${D(d, "literals")} đường dẫn API trong JS`;
+    case "grounding.source_map": return `Đọc source map ${D(d, "script")}: +${D(d, "new_paths")} path`;
+    case "grounding.har": return `Nạp HAR: ${D(d, "entries")} mục`;
+    case "grounding.wayback": return `Wayback: ${D(d, "urls")} URL`;
+    case "login.candidates": return `Tìm thấy ${D(d, "count")} ứng viên endpoint đăng nhập`;
+    case "context.done": return d.domain ? `Nhận diện lĩnh vực: ${d.domain}` : "Phân tích ngữ cảnh xong";
+    case "baseline.done": return `Kiểm tra ban đầu: ${D(d, "sent")} request, ${D(d, "hits")} kết quả`;
+    case "plan.branches": return "Lập kế hoạch phân nhánh fuzz";
+    case "plan.rewind": return "Quay lại suy luận ngữ cảnh";
+    case "branch.opened": return `Mở nhánh ${D(d, "branch") || "/"} (budget ${D(d, "budget")}, lý do ${D(d, "reason")})`;
+    case "branch.closed": return `Đóng nhánh ${D(d, "branch") || "/"} — ${D(d, "reason")}`;
+    case "branch.turn": return `Nhánh ${D(d, "branch") || "/"} lượt ${D(d, "turn")}: gửi ${D(d, "sent")}, hit ${D(d, "hits")}, còn ${fmt(d.budget_left)} request`;
+    case "feedback_crawl.round": return `Crawl theo hit: ${D(d, "pages", 0)} trang mới từ ${(d.seeds || []).length} seed`;
+    case "feedback_crawl.stopped": return `Crawl theo hit dừng: ${D(d, "reason")}`;
+    case "params.done": return `Dò tham số xong: ${D(d, "found")} tham số trên ${D(d, "endpoints")} endpoint`;
+    case "params.skipped": return "Bỏ qua dò tham số (hết ngân sách)";
+    case "value_fuzz.done": return `Fuzz giá trị xong: ${D(d, "slots")} slot`;
+    case "tuning.applied": return "Điều chỉnh rate/timeout theo phản hồi";
+    case "incident.pause": return `Tạm dừng ${D(d, "applied")}s do sự cố`;
+    case "graph.synced": return `Đã ghi knowledge graph: ${D(d, "nodes")} node, ${D(d, "lessons")} bài học`;
+    case "graph.priors": return `Nạp prior từ knowledge graph (${D(d, "words")} từ)`;
+    case "proxy.switched": return `Đổi proxy (${D(d, "reason")})`;
+    case "browser.done": return `Trình duyệt xong: ${D(d, "requests")} request`;
+  }
+  if (row.component === "finding") return `Phát hiện [${row.event}] ${D(d, "path", D(d, "endpoint", ""))}${d.name ? "?" + d.name : ""} ${d.status ? "(" + d.status + ")" : ""}`;
+  if (row.component === "decision") {
+    const who = d.source === "llm" ? "LLM" : "Planner";
+    return `${who} → ${D(d, "action", row.event)}${d.branch ? " @" + d.branch : ""}${d.why ? " — " + d.why : ""}`;
+  }
+  if (row.component === "critic") return `Tự đánh giá nhánh ${D(d, "branch") || "/"}: điều chỉnh hướng dò`;
+  if (row.component === "engine") {
+    const ev = {sentinel: "Kiểm tra target còn phản hồi", breaker_open: "Tạm ngừng gửi do target lỗi liên tiếp",
+                breaker_half_open: "Thử gửi lại sau khi tạm ngừng", breaker_closed: "Target phản hồi bình thường trở lại",
+                breaker_dismissed: "Target vẫn phản hồi bình thường", cooldown: "Giảm tốc độ gửi",
+                host_blocked: "Target chặn — dừng gửi", rerouted: "Đổi proxy", network_lost: "Mất kết nối mạng",
+                network_restored: "Có mạng trở lại"}[row.event];
+    return ev || `Điều phối request: ${row.event}`;
+  }
+  if (row.component === "auth") return `Xác thực: ${row.event}${d.profile ? " (" + d.profile + ")" : ""}${d.reason ? " — " + d.reason : ""}`;
+  if (row.component === "llm") return `LLM: ${row.event}${d.operation ? " (" + d.operation + ")" : ""}`;
+  if (row.component === "verdict") return `${row.event}: ${D(d, "path", "")} (${D(d, "status", "—")})`;
+  return null;
+}
+function stepOfLog(row) {
+  const c = row.component, e = row.event;
+  if (c === "guard" || (c === "session" && e === "start")) return 0;
+  if (c === "grounding" || c === "browser") return 1;
+  if (c === "login" || c === "auth" || c === "auth_crawl") return 2;
+  if (c === "context") return 3;
+  if (c === "baseline") return 4;
+  if (c === "plan" || c === "value_fuzz") return 5;
+  if (c === "params") return 6;
+  if (c === "finding") return {parameter: 6, value_reachable: 5, auth_probe: 2, auth_crawl: 2, auth_unlocked: 2}[e] ?? 7;
+  if (c === "decision" && e === "context") return 3;
+  if (["branch", "decision", "critic", "tuning", "verdict", "feedback_crawl"].includes(c)) return 7;
+  if ((c === "graph" && e === "synced") || (c === "session" && e === "end")) return 8;
+  return undefined;
+}
+
+let logFlush = null;
+function onLog(row, t) {
+  S.logs.push(row); if (S.logs.length > 5000) S.logs.shift();
+  const text = human(row);
+  const d = row.data || {};
+  const step = stepOfLog(row); if (step !== undefined) setStep(step);
+  if (text && LEVELS[row.level] >= 20) {
+    setActivity(text, `Bước ${Math.max(0, S.step) + 1}/${STEPS.length}: ${STEPS[Math.max(0, S.step)][1]}`, "");
+    pushTicker(text);
+  }
+  if (row.level === "warning" || row.level === "error") {
+    addError(row.level, `${row.component}.${row.event}`, text || JSON.stringify(d).slice(0, 400),
+             d.traceback || JSON.stringify(d, null, 2), Date.parse(row.ts));
+  }
+  if (row.component === "grounding" && row.event === "done") showTech(d.tech || {});
+  if (row.component === "context" && row.event === "done" && d.domain) $("ctxInfo").textContent = `Lĩnh vực: ${d.domain}`;
+  if (row.component === "session" && row.event === "start") S.budget = d.budget || S.budget;
+  if (row.component === "finding") {
+    const kind = row.event === "auth_unlocked" ? "auth_unlocked" : row.event;
+    const path = kind === "parameter" ? `${d.endpoint || d.path || ""}?${d.name || ""}` : (d.path || d.endpoint);
+    addFinding(kind, path, {status: d.status, signals: d.signals, source: d.origin || d.profile || d.source || ""});
+  }
+  if (row.component === "branch") {
+    const b = branch(d.branch || "");
+    if (row.event === "opened") { b.status = "open"; b.budget = d.budget; b.note = d.reason || ""; }
+    else if (row.event === "closed") { b.status = "closed"; b.note = d.reason || ""; }
+    else if (row.event === "turn") { b.turns++; b.sent += d.sent || 0; b.hits += d.hits || 0; }
+    renderBranches();
+  }
+  appendLog(row);
+}
+function logVisible(row) {
+  const q = $("logSearch").value.toLowerCase();
+  if (LEVELS[row.level] < LEVELS[$("logLevel").value]) return false;
+  return !q || JSON.stringify(row).toLowerCase().includes(q);
+}
+function logRow(row) {
+  const text = human(row) || "";
+  const data = JSON.stringify(row.data || {});
+  return `<tr><td class="dim" style="width:90px">${esc((row.ts || "").slice(11, 23))}</td><td style="width:70px"><span class="lv lv-${row.level}">${esc(row.level.toUpperCase())}</span></td>`
+    + `<td style="width:200px;color:var(--teal)">${esc(row.component)}.${esc(row.event)}</td>`
+    + `<td>${esc(text)} <span class="dim">${esc(data.length > 260 ? data.slice(0, 260) + "…" : data)}</span></td></tr>`;
+}
+const logQueue = [];
+function appendLog(row) {
+  if (!logVisible(row)) { renderCounts(); return; }
+  logQueue.push(row);
+  if (!logFlush) logFlush = requestAnimationFrame(() => {
+    const body = $("logBody");
+    body.insertAdjacentHTML("beforeend", logQueue.splice(0).map(logRow).join(""));
+    while (body.rows.length > 1500) body.deleteRow(0);
+    $("logEmpty").style.display = body.rows.length ? "none" : "block";
+    if ($("logFollow").checked) $("logWrap").scrollTop = $("logWrap").scrollHeight;
+    logFlush = null; renderCounts();
+  });
+}
+function renderLogs() {
+  $("logBody").innerHTML = S.logs.filter(logVisible).slice(-1500).map(logRow).join("");
+  $("logEmpty").style.display = $("logBody").rows.length ? "none" : "block";
+}
+function showTech(tech) {
+  Object.assign(S.tech, tech);
+  const names = Object.keys(S.tech);
+  $("techCard").style.display = names.length ? "block" : "none";
+  $("techChips").innerHTML = names.map((n) => `<span class="chip">${esc(n)}${typeof S.tech[n] === "number" ? `<b>${S.tech[n]}</b>` : ""}</span>`).join("");
+}
+
+/* ------------------------------------------------------------------ final report */
+function onResult(e) {
+  S.report = e;
+  for (const h of e.hosts || []) {
+    if (h.status !== "done") addError("error", "host " + (h.host || ""), `${h.status}: ${h.reason || ""}`);
+  }
+  // Kết quả cuối thay cho bản tạm trong lúc chạy; endpoint mở bằng token chỉ hiện một dòng.
+  if ((e.reports || []).length) S.findings.clear();
+  for (const r of e.reports || []) {
+    const {unlocked, required, seen} = splitAuth(r);
+    const groups = [["verified", (r.verified || []).filter((f) => !seen.has(f.path))], ["auth_unlocked", unlocked],
+                    ["auth_required", required], ["blocked", r.blocked || []]];
+    for (const [kind, rows] of groups) {
+      for (const f of rows) addFinding(kind, f.path, {status: f.status_code, signals: f.signals, source: f.source || f.origin || "baseline"});
+    }
+    for (const p of r.parameters || []) addFinding("parameter", `${p.endpoint}?${p.name}`, {status: p.status_code ?? p.status, signals: p.signals, source: p.source || "grounding"});
+    if (Array.isArray(r.tech)) { const t = {}; r.tech.forEach((x) => (t[x] = true)); showTech(t); }
+    if (typeof r.requests === "number") S.requests = Math.max(S.requests, r.requests);
+  }
+  renderStats(); renderReport();
+}
+// Endpoint 401/403 khi ẩn danh nhưng 200 khi có token (auth_differential) cũng là "chỉ truy cập được khi đăng nhập".
+function splitAuth(r) {
+  const unlocked = [...(r.unlocked_by_auth || [])];
+  const seen = new Set(unlocked.map((f) => f.path));
+  const opened = new Map((r.auth_differential || [])
+    .filter((x) => [401, 403].includes(x.anonymous) && x.authenticated === 200).map((x) => [x.path, x.profile]));
+  const required = [];
+  for (const f of r.auth_required || []) {
+    if (opened.has(f.path)) {
+      if (!seen.has(f.path)) unlocked.push(Object.assign({}, f, {status_code: 200, source: "auth_probe", profile: opened.get(f.path)}));
+      seen.add(f.path);
+    } else required.push(f);
+  }
+  return {unlocked, required, seen};
+}
+function list(items, fn) {
+  return items && items.length ? `<ul class="plain">${items.map((x) => `<li>${fn(x)}</li>`).join("")}</ul>` : '<div class="dim">(không có)</div>';
+}
+function renderReport() {
+  const e = S.report; if (!e) return;
+  const reps = e.reports || [];
+  let html = `<div style="display:flex;gap:10px;align-items:center;margin-bottom:14px;flex-wrap:wrap">`
+    + `<span class="muted">Phiên:</span><span class="mono" style="word-break:break-all">${esc(e.session || "-")}</span><span class="spacer"></span>`
+    + `<button class="btn sm" type="button" id="dlJson">⬇ Tải report.json</button></div>`;
+  if (!reps.length) html += '<div class="empty"><div class="em">⚠</div>Không có báo cáo host nào — xem tab Lỗi.</div>';
+  for (const r of reps) {
+    const {unlocked, required, seen} = splitAuth(r);
+    const anonymous = (r.verified || []).filter((f) => !seen.has(f.path));
+    const profiles = [...new Set([...(r.auth_sessions || []), ...unlocked, ...(r.auth_differential || [])]
+      .map((x) => x.profile).filter(Boolean))];
+    html += `<div class="kv">`
+      + `<div><span>Target</span><b class="mono">${esc(r.target)}</b></div>`
+      + `<div><span>Kết thúc</span><b>${esc(stopText(r.stop_reason))}</b></div>`
+      + `<div><span>Request đã gửi</span><b>${fmt(r.requests)}</b></div>`
+      + `<div><span>Đăng nhập</span><b>${profiles.length ? "Có (" + esc(profiles.join(", ")) + ")" : "Không dùng"}</b></div>`
+      + `</div>`;
+    if ((r.tech || []).length) html += `<h3 class="sec">Công nghệ nhận diện</h3><div class="chips">${r.tech.map((t) => `<span class="chip">${esc(t)}</span>`).join("")}</div>`;
+    html += `<h3 class="sec">Endpoint xác minh — không cần đăng nhập (${anonymous.length})</h3>` + list(anonymous, (f) => `${statusCell(f.status_code)} ${esc(f.path)}`);
+    if (profiles.length) html += `<h3 class="sec">Endpoint xác minh — chỉ truy cập được khi đăng nhập (${unlocked.length})</h3>` + list(unlocked, (f) => `${statusCell(f.status_code)} ${esc(f.path)}`);
+    html += `<h3 class="sec">Endpoint yêu cầu quyền${profiles.length ? ", tài khoản test chưa mở được" : ""} (${required.length})</h3>`
+      + list(required, (f) => `${statusCell(f.status_code)} ${esc(f.path)}`);
+    html += `<h3 class="sec">Tham số (${(r.parameters || []).length})</h3>` + list(r.parameters, (p) => `${esc(p.endpoint)}?<b>${esc(p.name)}</b>`);
+    if ((r.login_endpoints || []).length) html += `<h3 class="sec">Endpoint đăng nhập phát hiện được</h3>` + list(r.login_endpoints, (x) => esc(x.path || ""));
+    html += `<h3 class="sec">File báo cáo</h3><div class="mono" style="word-break:break-all">${esc(r.report_md || "")}</div>`;
+  }
+  $("report").innerHTML = html;
+  const dl = $("dlJson");
+  if (dl) dl.onclick = () => {
+    const blob = new Blob([JSON.stringify(e.reports, null, 2)], {type: "application/json"});
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "sentinel-report.json"; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+}
+
+/* ------------------------------------------------------------------ event stream */
+function handle(e) {
+  switch (e.kind) {
+    case "scan_started":
+      reset(); S.target = e.target; S.started = e.t * 1000; S.budget = Number((e.options || {}).max_requests) || 0;
+      $("headTarget").textContent = e.target; setStep(0);
+      setActivity("Đang khởi động tiến trình quét…", e.target, ""); break;
+    case "state": setState(e.state); break;
+    case "session": S.session = e.path; $("sessionPath").textContent = "Phiên: " + e.path; break;
+    case "progress": S.requests = Math.max(S.requests, e.requests); renderStats(); break;
+    case "request": addRequest(e); break;
+    case "stderr": addError(/warn/i.test(e.line) ? "warning" : "error", "tiến trình quét", e.line, null, e.t * 1000); break;
+    case "error": addError("error", e.source || "ui", e.message, null, e.t * 1000); break;
+    case "log": onLog(e.row, e.t); break;
+    case "result": onResult(e); break;
+  }
+}
+let es;
+function connect() {
+  es = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
+  es.onopen = () => { $("conn").textContent = "● đã kết nối"; $("conn").className = "conn"; };
+  es.onerror = () => { $("conn").textContent = "● mất kết nối — đang thử lại"; $("conn").className = "conn off"; };
+  es.onmessage = (m) => { try { handle(JSON.parse(m.data)); } catch (err) { console.error(err); } };
+}
+
+/* ------------------------------------------------------------------ form */
+function formError(msg) { const el = $("formErr"); el.textContent = msg || ""; el.style.display = msg ? "block" : "none"; }
+function isPrivateHost(url) {
+  try {
+    const h = new URL(url).hostname.replace(/^\[|\]$/g, "");
+    return /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|localhost$)/.test(h);
+  } catch { return false; }
+}
+$("target").addEventListener("input", () => { if (isPrivateHost($("target").value)) $("lab").checked = true; });
+document.querySelectorAll("#preset button").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll("#preset button").forEach((x) => x.classList.toggle("on", x === b));
+  const p = PRESETS[b.dataset.p]; for (const k in p) $(k).value = p[k];
+}));
+async function post(path, body) {
+  const res = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", "X-Sentinel-Token": TOKEN},
+                                 body: JSON.stringify(body || {})});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+$("form").addEventListener("submit", async (ev) => {
+  ev.preventDefault(); formError("");
+  const body = {target: $("target").value.trim(), lab: $("lab").checked,
+                llm: $("llm").checked, graph: $("graph").checked, auth_file: $("auth_file").value.trim(),
+                har_file: $("har_file").value.trim()};
+  for (const k of ["max_requests", "rate", "timeout", "duration", "max_turns"]) body[k] = Number($(k).value);
+  if (!body.target) return formError("Nhập target URL.");
+  $("startBtn").disabled = true;
+  try { await post("/api/scan", body); } catch (err) { formError(err.message); $("startBtn").disabled = false; }
+});
+$("stopBtn").addEventListener("click", async () => {
+  if (!confirm("Dừng lượt quét đang chạy?")) return;
+  try { await post("/api/stop"); } catch (err) { formError(err.message); }
+});
+
+/* ------------------------------------------------------------------ tabs & filters */
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("on", x === t));
+  document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === "pane-" + t.dataset.tab));
+}));
+document.querySelectorAll("#pane-results .filter").forEach((f) => f.addEventListener("click", () => {
+  document.querySelectorAll("#pane-results .filter").forEach((x) => x.classList.toggle("on", x === f));
+  resFilter = f.dataset.f; renderResults();
+}));
+$("resSearch").addEventListener("input", renderResults);
+$("feedSearch").addEventListener("input", renderFeed);
+$("feedHits").addEventListener("click", () => { $("feedHits").classList.toggle("on"); renderFeed(); });
+$("logSearch").addEventListener("input", renderLogs);
+$("logLevel").addEventListener("change", renderLogs);
+$("copyRes").addEventListener("click", () => {
+  const text = [...S.findings.values()].map((f) => `${f.kind}\t${f.status ?? ""}\t${f.path}`).join("\n");
+  navigator.clipboard?.writeText(text);
+});
+setInterval(() => {
+  if (S.started) {
+    const ms = (S.ended || Date.now()) - S.started, s = Math.max(0, Math.floor(ms / 1000));
+    $("elapsed").textContent = `⏱ ${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  }
+  if (S.state === "running") renderStats();
+}, 1000);
+
+reset();
+connect();
+</script>
+</body>
+</html>
