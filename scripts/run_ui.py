@@ -2,7 +2,8 @@
 
   python scripts/run_ui.py [--port 8765] [--no-browser] [--output-base DIR]
 
-Mỗi lượt quét trong giao diện chạy `run_sentinel.py scan --target ...` (cùng guard/budget/rate).
+Mỗi lượt quét trong giao diện chạy `run_sentinel.py scan --target ...` (cùng guard/budget/rate);
+nút "Tiếp tục" ở mục Phiên chưa xong chạy `scan --session <thư mục>` để quét tiếp phiên đã dừng.
 Chỉ quét target bạn được phép kiểm thử.
 """
 import argparse

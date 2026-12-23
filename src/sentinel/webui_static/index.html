@@ -39,7 +39,13 @@ header{display:flex;align-items:center;gap:16px;padding:10px 20px;border-bottom:
 .card-h{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line);font-weight:600;font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted)}
 .card-b{padding:16px}
 main{display:flex;flex-direction:column;gap:16px;min-width:0}
-aside{position:sticky;top:64px}
+aside{position:sticky;top:64px;display:flex;flex-direction:column;gap:16px;max-height:calc(100vh - 80px);overflow-y:auto}
+.resume-item{border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--panel-2);margin-bottom:10px}
+.resume-item .tg{font-family:var(--mono);font-size:12.5px;word-break:break-all}
+.resume-item .meta{font-size:11.5px;color:var(--muted);margin:4px 0 8px}
+.resume-item .bar{height:5px;background:var(--bg);border-radius:4px;overflow:hidden;margin:0 0 8px}
+.resume-item .bar i{display:block;height:100%;background:var(--accent)}
+.resume-note{font-size:11.5px;color:var(--dim);margin-top:4px}
 
 /* ---------- form ---------- */
 label.f{display:block;font-size:12px;color:var(--muted);margin:0 0 6px}
@@ -208,6 +214,15 @@ ul.plain li{padding:2px 0;word-break:break-all}
         <div id="sessionPath" class="session-path"></div>
       </div>
     </form>
+    <section class="card" id="resumeCard">
+      <div class="card-h">⟲ Phiên chưa xong<span class="spacer" style="flex:1"></span>
+        <button type="button" id="resumeRefresh" class="btn sm">Làm mới</button></div>
+      <div class="card-b">
+        <div id="resumeList"></div>
+        <div id="resumeEmpty" class="muted" style="font-size:13px">Không có phiên dở dang.</div>
+        <div class="resume-note">Tiếp tục giữ nguyên target và ngân sách của phiên; các tuỳ chọn khác (rate, timeout, LLM, auth…) lấy theo form hiện tại.</div>
+      </div>
+    </section>
   </aside>
 
   <!-- ================= MAIN ================= -->
@@ -424,8 +439,9 @@ function setState(state) {
   if (state === "finished") setActivity("Hoàn tất lượt quét.", "Xem tab Kết quả và Báo cáo.", "ok");
   else if (state === "partial") setActivity("Lượt quét xong một phần.", "Một số host bị từ chối hoặc lỗi — xem tab Lỗi.", "bad");
   else if (state === "failed") setActivity("Lượt quét thất bại.", "Xem chi tiết trong tab Lỗi.", "bad");
-  else if (state === "stopped") setActivity("Đã dừng theo yêu cầu.", "Journal được giữ lại — có thể resume bằng CLI: scan --session <thư mục phiên>.", "bad");
+  else if (state === "stopped") setActivity("Đã dừng theo yêu cầu.", "Journal được giữ lại — bấm “Tiếp tục” ở mục Phiên chưa xong để quét tiếp.", "bad");
   renderSteps();
+  if (!busy) loadSessions(); else renderSessions();
 }
 
 /* ------------------------------------------------------------------ results */
@@ -538,6 +554,7 @@ function human(row) {
     case "session.end": return `Kết thúc: ${stopText(d.stop_reason)} — ${fmt(d.requests)} request, ${fmt(d.verified)} endpoint xác minh`;
     case "session.aborted": return `Phiên bị huỷ ở pha ${D(d, "phase")}`;
     case "session.host_failed": return `Host lỗi: ${D(d, "target")}`;
+    case "process.stderr": return D(d, "line", "");
     case "grounding.done": return `Thu thập xong: ${fmt(d.observed)} path quan sát, ${fmt(d.fetched)} trang tải, ${fmt(d.parameters)} tham số`;
     case "grounding.empty": return "Target không trả trang nào dùng được";
     case "grounding.template_closed": return `Gộp template ${D(d, "template")} (${D(d, "instances")} trang)`;
@@ -629,6 +646,18 @@ function onLog(row, t) {
     else if (row.event === "turn") { b.turns++; b.sent += d.sent || 0; b.hits += d.hits || 0; }
     renderBranches();
   }
+  appendLog(row);
+}
+/* stderr của tiến trình quét: chỉ dòng lỗi thật vào tab Lỗi; dòng thông tin (vd. log HTTP của
+   thư viện gọi LLM "HTTP Request: ... 200 OK") vào tab Nhật ký ở mức INFO. */
+const STDERR_ERROR = /\bERROR\b|Traceback|Exception|\b\w+Error:/;
+const STDERR_WARNING = /warn/i;
+function onStderr(line, t) {
+  if (STDERR_ERROR.test(line)) return addError("error", "tiến trình quét", line, null, t * 1000);
+  if (STDERR_WARNING.test(line)) return addError("warning", "tiến trình quét", line, null, t * 1000);
+  const row = {ts: new Date(t * 1000).toISOString(), level: "info", component: "process", event: "stderr",
+               data: {line}};
+  S.logs.push(row); if (S.logs.length > 5000) S.logs.shift();
   appendLog(row);
 }
 function logVisible(row) {
@@ -748,12 +777,12 @@ function handle(e) {
     case "scan_started":
       reset(); S.target = e.target; S.started = e.t * 1000; S.budget = Number((e.options || {}).max_requests) || 0;
       $("headTarget").textContent = e.target; setStep(0);
-      setActivity("Đang khởi động tiến trình quét…", e.target, ""); break;
+      setActivity((e.options || {}).resume ? "Đang tiếp tục phiên dở dang…" : "Đang khởi động tiến trình quét…", e.target, ""); break;
     case "state": setState(e.state); break;
     case "session": S.session = e.path; $("sessionPath").textContent = "Phiên: " + e.path; break;
     case "progress": S.requests = Math.max(S.requests, e.requests); renderStats(); break;
     case "request": addRequest(e); break;
-    case "stderr": addError(/warn/i.test(e.line) ? "warning" : "error", "tiến trình quét", e.line, null, e.t * 1000); break;
+    case "stderr": onStderr(e.line, e.t); break;
     case "error": addError("error", e.source || "ui", e.message, null, e.t * 1000); break;
     case "log": onLog(e.row, e.t); break;
     case "result": onResult(e); break;
@@ -797,6 +826,62 @@ $("form").addEventListener("submit", async (ev) => {
   $("startBtn").disabled = true;
   try { await post("/api/scan", body); } catch (err) { formError(err.message); $("startBtn").disabled = false; }
 });
+/* ------------------------------------------------------------------ resume */
+let SESSIONS = [];
+function formOptions() {
+  const body = {lab: $("lab").checked, llm: $("llm").checked, graph: $("graph").checked,
+                auth_file: $("auth_file").value.trim(), har_file: $("har_file").value.trim()};
+  for (const k of ["max_requests", "rate", "timeout", "duration", "max_turns"]) body[k] = Number($(k).value);
+  return body;
+}
+function sessionTime(name) {
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/.exec(name);
+  return m ? new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6])).toLocaleString("vi-VN") : name;
+}
+async function loadSessions() {
+  try {
+    const res = await fetch(`/api/sessions?token=${encodeURIComponent(TOKEN)}`);
+    SESSIONS = res.ok ? (await res.json()).sessions || [] : [];
+  } catch { SESSIONS = []; }
+  renderSessions();
+}
+function renderSessions() {
+  const busy = S.state === "running" || S.state === "starting";
+  $("resumeEmpty").style.display = SESSIONS.length ? "none" : "block";
+  $("resumeList").innerHTML = SESSIONS.map((s, i) => {
+    const pct = s.budget ? Math.min(100, Math.round(100 * s.spent / s.budget)) : 0;
+    const used = s.budget ? `${fmt(s.spent)} / ${fmt(s.budget)} request` : "chưa gửi request nào";
+    return `<div class="resume-item"><div class="tg">${esc(s.target)}</div>`
+      + `<div class="meta">${esc(sessionTime(s.session))} · ${used}${s.llm ? " · có LLM" : ""}</div>`
+      + (s.budget ? `<div class="bar"><i style="width:${pct}%"></i></div>` : "")
+      + `<div style="display:flex;gap:8px"><button type="button" class="btn sm primary" data-resume="${i}" ${busy ? "disabled" : ""}>▶ Tiếp tục</button>`
+      + `<button type="button" class="btn sm danger" data-delete="${i}">🗑 Xoá</button></div></div>`;
+  }).join("");
+}
+$("resumeList").addEventListener("click", async (ev) => {
+  const del = ev.target.closest("[data-delete]");
+  if (del) return deleteSession(SESSIONS[Number(del.dataset.delete)], del);
+  const btn = ev.target.closest("[data-resume]"); if (!btn) return;
+  const s = SESSIONS[Number(btn.dataset.resume)]; if (!s) return;
+  if (!confirm(`Tiếp tục quét ${s.target}?\nTarget và ngân sách giữ như lần đầu; các tuỳ chọn khác lấy theo form hiện tại.`)) return;
+  formError("");
+  $("target").value = s.target;
+  if (s.budget) $("max_requests").value = s.budget;
+  if (isPrivateHost(s.target)) $("lab").checked = true;
+  const body = Object.assign(formOptions(), {session: s.session});
+  btn.disabled = true; $("startBtn").disabled = true;
+  try { await post("/api/resume", body); }
+  catch (err) { formError(err.message); $("startBtn").disabled = false; loadSessions(); }
+});
+async function deleteSession(s, btn) {
+  if (!s) return;
+  if (!confirm(`Xoá vĩnh viễn phiên ${s.target} (${sessionTime(s.session)})?\n`
+               + "Toàn bộ thư mục phiên — nhật ký, journal, checkpoint, kết quả đã tìm — sẽ bị xoá và không thể tiếp tục hay khôi phục.")) return;
+  formError(""); btn.disabled = true;
+  try { const res = await post("/api/delete-session", {session: s.session}); SESSIONS = res.sessions || []; renderSessions(); }
+  catch (err) { formError(err.message); loadSessions(); }
+}
+$("resumeRefresh").addEventListener("click", loadSessions);
 $("stopBtn").addEventListener("click", async () => {
   if (!confirm("Dừng lượt quét đang chạy?")) return;
   try { await post("/api/stop"); } catch (err) { formError(err.message); }
@@ -830,6 +915,7 @@ setInterval(() => {
 
 reset();
 connect();
+loadSessions();
 </script>
 </body>
 </html>

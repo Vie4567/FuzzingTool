@@ -8,15 +8,23 @@ Phạm vi:
   guard, budget, rate, scope, stop-on-401/403/429 của CLI giữ nguyên, UI không gửi HTTP tới target.
 - Tiến độ đọc từ `debug.jsonl` (đã sanitize) và `journal.jsonl` (requests_total) của phiên; kết
   quả cuối đọc từ stdout JSON + `report.json`. Đẩy về trình duyệt bằng Server-Sent Events.
+- Tiếp tục phiên dở dang: liệt kê phiên một-target chưa xong trong thư mục đầu ra, chạy
+  `scan --session <thư mục>`. Target lấy từ hosts.json, ngân sách lấy từ journal (CLI từ chối
+  resume nếu đổi một trong hai); các tùy chọn khác theo form hiện tại.
+- Xoá phiên dở dang (theo TÊN): từ chối phiên đang chạy, phiên đã xong và phiên mà tiến trình khác
+  đang giữ khoá (session.lock).
 
 KHÔNG làm: chạy nhiều lượt quét song song, recon/approve nhiều host, nhận secret (chỉ nhận ĐƯỜNG DẪN
-file auth profile — profile vốn không chứa secret), phục vụ file tùy ý từ đĩa.
+file auth profile — profile vốn không chứa secret), phục vụ file tùy ý từ đĩa, resume thư mục nằm
+ngoài thư mục đầu ra (chỉ nhận TÊN phiên).
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -29,6 +37,11 @@ from src.engine.target import parse_target_url
 ROOT = Path(__file__).resolve().parents[2]
 STATIC = Path(__file__).resolve().parent / "webui_static"
 RUNNER = ROOT / "scripts" / "run_sentinel.py"
+DEFAULT_OUTPUT = ROOT / "output_samples" / "sentinel"   # = src.sentinel.session.DEFAULT_OUTPUT (tránh import nặng)
+SESSION_NAME = re.compile(r"^\d{8}T\d{6}Z_[0-9a-f]{8}$")   # tên do session.new_session_dir đặt
+MAX_SESSIONS = 30
+TAIL_BYTES = 256 * 1024
+_REQUESTS_TOTAL = re.compile(rb'"requests_total":(\d+)')
 MAX_EVENTS = 50_000
 MAX_TEXT = 1500
 MAX_LIST = 1000
@@ -57,8 +70,139 @@ def build_command(form, *, python=sys.executable, output_base=None):
         raise InputValidationError("Form must be a JSON object")
     target = parse_target_url(form.get("target"))
     argv = [python, "-B", str(RUNNER), "scan", "--target", target.url, "--log-level", "off"]
+    argv += _options(form, target)
+    if output_base:
+        argv += ["--output-base", str(output_base)]
+    return argv, target
+
+
+def build_resume_command(form, *, python=sys.executable, output_base=None):
+    """argv tiếp tục một phiên dở dang (chỉ nhận TÊN phiên trong thư mục đầu ra).
+
+    Target và ngân sách lấy từ phiên, không từ form. Trả (argv, target, info)."""
+    if not isinstance(form, dict):
+        raise InputValidationError("Form must be a JSON object")
+    directory = _session_dir(form.get("session"), output_base)
+    info = session_info(directory)
+    if info is None:
+        raise InputValidationError("Phiên này đã quét xong hoặc không tiếp tục được")
+    target = parse_target_url(info["target"])
+    argv = [python, "-B", str(RUNNER), "scan", "--session", str(directory), "--log-level", "off"]
+    argv += _options(form, target, budget=info["budget"])
+    return argv, target, info
+
+
+def _session_dir(name, output_base=None):
+    """Thư mục của phiên `name` — chỉ TÊN, chỉ con trực tiếp của thư mục đầu ra, không là liên kết."""
+    if not isinstance(name, str) or not SESSION_NAME.match(name):
+        raise InputValidationError("Tên phiên không hợp lệ")
+    base = Path(output_base or DEFAULT_OUTPUT).resolve()
+    raw = base / name
+    if raw.is_symlink() or getattr(raw, "is_junction", lambda: False)():
+        raise InputValidationError("Phiên không hợp lệ")
+    directory = raw.resolve()
+    if directory.parent != base or not directory.is_dir():
+        raise InputValidationError("Không tìm thấy phiên")
+    return directory
+
+
+def delete_session(form, *, output_base=None, running=None):
+    """Xoá vĩnh viễn thư mục một phiên CHƯA xong. Từ chối phiên đang chạy hoặc đang bị khoá."""
+    if not isinstance(form, dict):
+        raise InputValidationError("Form must be a JSON object")
+    directory = _session_dir(form.get("session"), output_base)
+    if directory.name == running:
+        raise InputValidationError("Không xoá được phiên đang chạy; dừng nó trước")
+    if session_info(directory) is None:
+        raise InputValidationError("Chỉ xoá được phiên chưa xong")
+    from src.discovery.journal import JournalCorrupt, SessionLock
+    for host in (directory / "hosts").glob("*"):
+        if not host.is_dir():
+            continue
+        try:
+            with SessionLock(host):   # tiến trình khác (vd. CLI) đang giữ phiên -> không xoá
+                pass
+        except JournalCorrupt:
+            raise InputValidationError("Phiên đang được một tiến trình khác sử dụng") from None
+    try:
+        shutil.rmtree(directory)
+    except OSError as exc:
+        raise InputValidationError(f"Không xoá được phiên: {exc.strerror or exc}") from None
+    return {"deleted": directory.name}
+
+
+def _read_tail(path, size=TAIL_BYTES):
+    with Path(path).open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        handle.seek(max(0, handle.tell() - size))
+        return handle.read()
+
+
+def session_info(directory):
+    """Phiên một target CHƯA xong (chưa có summary.json, journal chưa có session_end); None nếu không.
+
+    Đọc dòng đầu journal (session_start: ngân sách gốc) và phần đuôi (requests_total gần nhất)."""
+    directory = Path(directory)
+    if (directory / "summary.json").exists():
+        return None
+    try:
+        rows = json.loads((directory / "hosts.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    approved = [r for r in rows if isinstance(r, dict) and r.get("approved") is True
+                and isinstance(r.get("url"), str)] if isinstance(rows, list) else []
+    if len(approved) != 1:   # UI chỉ tạo phiên một target; phiên nhiều host tiếp tục bằng CLI
+        return None
+    info = {"session": directory.name, "target": approved[0]["url"], "budget": None, "spent": 0,
+            "llm": None, "max_turns": None, "modified": None}
+    journals = sorted((directory / "hosts").glob("*/journal.jsonl"))
+    try:
+        info["modified"] = max([directory.stat().st_mtime] + [j.stat().st_mtime for j in journals])
+        if journals:
+            with journals[0].open("rb") as handle:
+                first = json.loads(handle.readline().decode("utf-8"))
+            if first.get("kind") != "session_start":
+                return None
+            payload = first.get("payload") or {}
+            budget = payload.get("budget")
+            info["budget"] = budget if isinstance(budget, int) and not isinstance(budget, bool) else None
+            info["llm"] = bool(payload.get("llm"))
+            info["max_turns"] = (payload.get("params") or {}).get("max_turns")
+            tail = _read_tail(journals[0])
+            if b'"kind":"session_end"' in tail:
+                return None
+            totals = _REQUESTS_TOTAL.findall(tail)
+            info["spent"] = int(totals[-1]) if totals else 0
+    except (OSError, ValueError, AttributeError):
+        return None
+    return info
+
+
+def list_sessions(output_base=None, *, exclude=None, limit=MAX_SESSIONS):
+    """Các phiên dở dang mới nhất trước (tên phiên bắt đầu bằng thời điểm tạo)."""
+    base = Path(output_base or DEFAULT_OUTPUT)
+    try:
+        names = sorted((p.name for p in base.iterdir() if p.is_dir() and SESSION_NAME.match(p.name)),
+                       reverse=True)
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        if name == exclude:
+            continue
+        info = session_info(base / name)
+        if info is not None:
+            out.append(info)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _options(form, target, budget=None):
+    """Cờ CLI chung cho quét mới và tiếp tục phiên; `budget` (từ journal) thay cho max_requests."""
+    argv = []
     for name, (flag, kind, low, high, default) in _LIMITS.items():
-        raw = form.get(name, default)
+        raw = budget if name == "max_requests" and budget is not None else form.get(name, default)
         try:
             value = kind(raw)
         except (TypeError, ValueError):
@@ -78,9 +222,7 @@ def build_command(form, *, python=sys.executable, output_base=None):
             if not Path(value).is_file():
                 raise InputValidationError(f"{flag}: không tìm thấy file")
             argv += [flag, value]
-    if output_base:
-        argv += ["--output-base", str(output_base)]
-    return argv, target
+    return argv
 
 
 class _Tail:
@@ -141,12 +283,34 @@ class ScanManager:
     # ---------------------------------------------------------------- lifecycle -------
     def start(self, form):
         argv, target = build_command(form, python=self.python, output_base=self.output_base)
+        return self._launch(argv, target, form)
+
+    def resume(self, form):
+        """Tiếp tục phiên dở dang `form["session"]`; target + ngân sách lấy từ phiên."""
+        argv, target, info = build_resume_command(form, python=self.python, output_base=self.output_base)
+        options = dict(form, target=target.url, resume=info["session"], resumed_from=info["spent"])
+        if info["budget"] is not None:
+            options["max_requests"] = info["budget"]
+        return self._launch(argv, target, options)
+
+    def _running_session(self):
+        with self.cond:
+            return self.session.name if self.session and self.state in ("starting", "running") else None
+
+    def sessions(self):
+        return list_sessions(self.output_base, exclude=self._running_session())
+
+    def delete(self, form):
+        result = delete_session(form, output_base=self.output_base, running=self._running_session())
+        return dict(result, sessions=self.sessions())
+
+    def _launch(self, argv, target, options):
         with self.cond:
             if self.state in ("starting", "running"):
                 raise InputValidationError("Đang có một lượt quét chạy; dừng nó trước")
             self.events, self.session, self.stopping = [], None, False
             self.state = "starting"
-        self.emit("scan_started", target=target.url, options={k: v for k, v in form.items()
+        self.emit("scan_started", target=target.url, options={k: v for k, v in options.items()
                                                                 if k not in ("auth_file", "har_file")})
         env = dict(os.environ if self.env is None else self.env, PYTHONIOENCODING="utf-8")
         try:
@@ -327,6 +491,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self._token_ok(query.get("token", [""])[0]):
                 return self._json(403, {"error": "bad token"})
             self._json(200, self.server.manager.snapshot())
+        elif parts.path == "/api/sessions":
+            if not self._token_ok(query.get("token", [""])[0]):
+                return self._json(403, {"error": "bad token"})
+            self._json(200, {"sessions": self.server.manager.sessions()})
         elif parts.path == "/api/events":
             if not self._token_ok(query.get("token", [""])[0]):
                 return self._json(403, {"error": "bad token"})
@@ -373,6 +541,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path == "/api/scan":
                 return self._json(200, manager.start(body))
+            if self.path == "/api/resume":
+                return self._json(200, manager.resume(body))
+            if self.path == "/api/delete-session":
+                return self._json(200, manager.delete(body))
             if self.path == "/api/stop":
                 return self._json(200, manager.stop())
         except InputValidationError as exc:

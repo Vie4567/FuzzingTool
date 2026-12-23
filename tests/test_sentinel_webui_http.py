@@ -109,6 +109,89 @@ class BuildCommandTests(unittest.TestCase):
                 webui.build_command(form, python="py")
 
 
+def fake_session(base, name="20261201T000000Z_0123abcd", *, budget=500, spent=120, url="http://127.0.0.1:9/",
+                 finished=False, summary=False):
+    """Phiên dở dang tối thiểu như run_sentinel để lại (hosts.json + dòng đầu/đuôi journal)."""
+    directory = Path(base) / name
+    host = directory / "hosts" / "127.0.0.1_9"
+    host.mkdir(parents=True)
+    (directory / "hosts.json").write_text(json.dumps([{"url": url, "host": "127.0.0.1", "approved": True}]),
+                                          encoding="utf-8")
+    lines = [{"kind": "session_start", "payload": {"budget": budget, "llm": False, "params": {"max_turns": 40}}},
+             {"kind": "measured", "payload": {"id": 1, "requests_total": spent}}]
+    if finished:
+        lines.append({"kind": "session_end", "payload": {}})
+    (host / "journal.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in lines),
+                                        encoding="utf-8")
+    if summary:
+        (directory / "summary.json").write_text("[]", encoding="utf-8")
+    return directory
+
+
+class ResumeCommandTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = temporary.name
+
+    def test_lists_only_unfinished_sessions_newest_first(self):
+        fake_session(self.base, "20261201T000000Z_0123abcd")
+        fake_session(self.base, "20261202T000000Z_0123abce")
+        fake_session(self.base, "20261203T000000Z_0123abcf", finished=True)
+        fake_session(self.base, "20261204T000000Z_0123abd0", summary=True)
+        sessions = webui.list_sessions(self.base)
+        self.assertEqual([s["session"] for s in sessions], ["20261202T000000Z_0123abce", "20261201T000000Z_0123abcd"])
+        self.assertEqual((sessions[0]["budget"], sessions[0]["spent"]), (500, 120))
+        self.assertEqual(webui.list_sessions(self.base, exclude="20261202T000000Z_0123abce")[0]["session"],
+                         "20261201T000000Z_0123abcd")
+
+    def test_resume_keeps_target_and_budget_from_session(self):
+        directory = fake_session(self.base)
+        argv, target, info = webui.build_resume_command(
+            dict(session=directory.name, max_requests=1000, rate=7, lab=True, target="http://evil.example/"),
+            python="py", output_base=self.base)
+        self.assertEqual(argv[:4], ["py", "-B", str(webui.RUNNER), "scan"])
+        self.assertEqual(argv[argv.index("--session") + 1], str(directory.resolve()))
+        self.assertNotIn("--target", argv)
+        self.assertNotIn("--output-base", argv)
+        self.assertEqual(argv[argv.index("--max-requests") + 1], "500")   # từ journal, không từ form
+        self.assertEqual(argv[argv.index("--rate") + 1], "7.0")           # tuỳ chọn khác theo form
+        self.assertEqual(argv[argv.index("--lab") + 1], "127.0.0.1:9")
+        self.assertEqual((target.url, info["spent"]), ("http://127.0.0.1:9/", 120))
+
+    def test_delete_removes_only_unfinished_idle_sessions(self):
+        from src.discovery.journal import SessionLock
+        keep = fake_session(self.base, "20261201T000000Z_0123abcd")
+        gone = fake_session(self.base, "20261202T000000Z_0123abce")
+        done = fake_session(self.base, "20261203T000000Z_0123abcf", finished=True)
+        self.assertEqual(webui.delete_session({"session": gone.name}, output_base=self.base),
+                         {"deleted": gone.name})
+        self.assertFalse(gone.exists())
+        refused = {"finished session": ({"session": done.name}, None),
+                   "running session": ({"session": keep.name}, keep.name),
+                   "path traversal": ({"session": "../x"}, None),
+                   "unknown session": ({"session": "20261209T000000Z_0123ffff"}, None),
+                   "not an object": (["x"], None)}
+        for name, (form, running) in refused.items():
+            with self.subTest(name), self.assertRaises(InputValidationError):
+                webui.delete_session(form, output_base=self.base, running=running)
+        with SessionLock(keep / "hosts" / "127.0.0.1_9"):   # tiến trình khác đang giữ phiên
+            with self.assertRaises(InputValidationError):
+                webui.delete_session({"session": keep.name}, output_base=self.base)
+        self.assertTrue(keep.exists() and done.exists())
+        webui.delete_session({"session": keep.name}, output_base=self.base)   # hết khoá thì xoá được
+        self.assertFalse(keep.exists())
+
+    def test_rejected_resume_requests(self):
+        fake_session(self.base, "20261203T000000Z_0123abcf", finished=True)
+        cases = {"no name": {}, "path traversal": {"session": "../x"}, "absolute path": {"session": self.base},
+                 "unknown session": {"session": "20261209T000000Z_0123ffff"},
+                 "finished session": {"session": "20261203T000000Z_0123abcf"}, "not an object": ["x"]}
+        for name, form in cases.items():
+            with self.subTest(name), self.assertRaises(InputValidationError):
+                webui.build_resume_command(form, python="py", output_base=self.base)
+
+
 class UiGuardTests(unittest.TestCase):
     """Guard của chính server UI; không lượt quét nào được khởi động."""
 
@@ -160,6 +243,11 @@ class UiGuardTests(unittest.TestCase):
     def test_read_api_needs_token(self):
         self.assertEqual(self.request("GET", "/api/state")[0], 403)
         self.assertEqual(self.request("GET", "/api/events?token=bad")[0], 403)
+        self.assertEqual(self.request("GET", "/api/sessions")[0], 403)
+        self.assertEqual(self.request("POST", "/api/resume", {"session": "x"}, {"Content-Type": "application/json"})[0],
+                         403)
+        self.assertEqual(self.request("POST", "/api/delete-session", {"session": "x"},
+                                      {"Content-Type": "application/json"})[0], 403)
         status, body = self.request("GET", "/api/state?token=t-local-only")
         self.assertEqual((status, json.loads(body)["state"]), (200, "idle"))
 
@@ -221,6 +309,53 @@ class UiScanHttpTests(unittest.TestCase):
         self.assertTrue(verified <= GROUND_TRUTH, verified - GROUND_TRUTH)
         events_log = [e["row"] for e in events if e["kind"] == "log"]
         self.assertTrue(any(r["component"] == "session" and r["event"] == "end" for r in events_log))
+
+    def test_stopped_scan_resumes_in_same_session_within_budget(self):
+        budget = 300
+        form = dict(target=self.lab.origin + "/", lab=True, max_requests=budget, rate=8,
+                    timeout=5, duration=300, max_turns=10)
+        self.manager.start(form)
+        events, last, end = [], 0, time.monotonic() + 120
+        while time.monotonic() < end:   # dừng khi đã gửi được một phần
+            for event in self.manager.since(last, timeout=1.0):
+                events.append(event)
+                last = event["id"]
+            if any(e["kind"] == "progress" and e["requests"] >= 60 for e in events):
+                break
+        self.manager.stop()
+        while not any(e["kind"] == "state" and e["state"] not in ("starting", "running") for e in events):
+            for event in self.manager.since(last, timeout=1.0):
+                events.append(event)
+                last = event["id"]
+        self.assertEqual([e["state"] for e in events if e["kind"] == "state"][-1], "stopped")
+        first = next(e["path"] for e in events if e["kind"] == "session")
+        sessions = webui.list_sessions(self.manager.output_base)
+        self.assertEqual([s["session"] for s in sessions], [Path(first).name])
+        before = len(self.lab.rows)
+        self.assertLess(before, budget)
+
+        resumed = self.run_scan_resume(dict(form, session=Path(first).name, max_requests=999, rate=50))
+        final = [e["state"] for e in resumed if e["kind"] == "state"][-1]
+        self.assertEqual(final, "finished", [e for e in resumed if e["kind"] in ("error", "stderr")])
+        self.assertEqual(next(e["path"] for e in resumed if e["kind"] == "session"), first)   # cùng thư mục
+        started = next(e for e in resumed if e["kind"] == "scan_started")
+        self.assertEqual(started["options"]["max_requests"], budget)   # ngân sách gốc, không phải 999
+        report = next(e for e in resumed if e["kind"] == "result")["reports"][0]
+        self.assertLessEqual(len(self.lab.rows), budget)   # cả hai lượt cộng lại vẫn trong ngân sách
+        self.assertLessEqual(report["requests"], budget)
+        self.assertGreater(len(self.lab.rows), before)
+        self.assertEqual(webui.list_sessions(self.manager.output_base), [])   # đã xong: không còn trong danh sách
+
+    def run_scan_resume(self, form, deadline=240):
+        self.manager.resume(form)
+        events, last, end = [], 0, time.monotonic() + deadline
+        while time.monotonic() < end:
+            for event in self.manager.since(last, timeout=1.0):
+                events.append(event)
+                last = event["id"]
+            if any(e["kind"] == "state" and e["state"] not in ("starting", "running") for e in events):
+                return events
+        self.fail("resumed scan did not finish in time")
 
     def test_refused_target_surfaces_as_error(self):
         # loopback không có --lab: guard của CLI từ chối, UI báo lỗi, lab không nhận request nào
